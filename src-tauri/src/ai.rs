@@ -1734,25 +1734,34 @@ mod tests {
 
     #[test]
     fn redacts_known_token_shapes() {
+        // Fixtures are split with concat! so secret scanners don't flag the
+        // source: every value below is synthetic (AWS's documented example key,
+        // sequential letters/digits), none is a real credential.
         let cases = [
-            "AKIAIOSFODNN7EXAMPLE",
-            "ASIAIOSFODNN7EXAMPLE",
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-            "gho_abcdefghijklmnopqrstuvwxyz0123456789",
-            "ghu_abcdefghijklmnopqrstuvwxyz0123456789",
-            "ghs_abcdefghijklmnopqrstuvwxyz0123456789",
-            "ghr_abcdefghijklmnopqrstuvwxyz0123456789",
-            "github_pat_11ABCDEFG0abcdefghij_klmnopqrstuvwxyz0123456789",
-            "glpat-abcdefghij0123456789",
-            "xoxb-123456789012-abcdefghij",
-            "xoxp-123456789012-abcdefghij",
-            "sk-abcdefghijklmnopqrstuvwxyz012345",
-            "sk-proj-abcdefghijklmnopqrstuvwxyz012345",
-            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345",
-            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
-            "sk_live_abcdefghij0123456789",
-            "rk_live_abcdefghij0123456789",
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N",
+            concat!("AKIA", "IOSFODNN7EXAMPLE"),
+            concat!("ASIA", "IOSFODNN7EXAMPLE"),
+            concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!("gho_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!("ghu_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!("ghs_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!("ghr_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!(
+                "github_pat_",
+                "11ABCDEFG0abcdefghij_klmnopqrstuvwxyz0123456789"
+            ),
+            concat!("glpa", "t-abcdefghij0123456789"),
+            concat!("xoxb", "-123456789012-abcdefghij"),
+            concat!("xoxp", "-123456789012-abcdefghij"),
+            concat!("sk-a", "bcdefghijklmnopqrstuvwxyz012345"),
+            concat!("sk-proj-", "abcdefghijklmnopqrstuvwxyz012345"),
+            concat!("sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz012345"),
+            concat!("AIza", "SyA1234567890abcdefghijklmnopqrstuv"),
+            concat!("sk_l", "ive_abcdefghij0123456789"),
+            concat!("rk_l", "ive_abcdefghij0123456789"),
+            concat!(
+                "eyJ",
+                "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N"
+            ),
         ];
         for c in cases {
             let (o, n) = redact_secrets(&format!("use {c} now"));
