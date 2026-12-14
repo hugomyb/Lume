@@ -13,6 +13,13 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # Tauri's JS packages must stay on the same minor as the Rust crates
+      # (`tauri build` refuses otherwise, checked by scripts/check-tauri-versions.mjs).
+      # Minor bumps are done by hand on both sides; patches stay automatic.
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "@tauri-apps/plugin-*"
+        update-types: ["version-update:semver-minor"]
 
   # Backend (Cargo) — minor/patch only, grouped. Majors are handled manually.
   - package-ecosystem: "cargo"
@@ -27,6 +34,11 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # Same rule on the Rust side (see the npm entry above).
+      - dependency-name: "tauri"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "tauri-plugin-*"
+        update-types: ["version-update:semver-minor"]
 
   # GitHub Actions — minor/patch only, grouped. Majors are handled manually.
   - package-ecosystem: "github-actions"

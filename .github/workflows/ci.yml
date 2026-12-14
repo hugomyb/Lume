@@ -43,6 +43,9 @@ jobs:
         run: npm ci
 
       # --- Required checks ---
+      - name: Tauri npm/Rust versions in step
+        run: node scripts/check-tauri-versions.mjs
+
       - name: Type-check (tsc)
         run: npx tsc --noEmit
 
