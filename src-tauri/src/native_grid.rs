@@ -24,17 +24,18 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor};
 use gtk::prelude::*;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::pty::PtyManager;
 
@@ -83,13 +84,52 @@ fn parse_hex(s: &str, fallback: Rgb) -> Rgb {
 struct GridStyle {
     cell_w: f64,
     cell_h: f64,
-    font: String,
+    /// Full pango family list (user's font + fallbacks), computed at attach.
+    font_family: String,
     font_px: f64,
     fg: Rgb,
     bg: Rgb,
     cursor: Rgb,
     selection: Rgb,
     ansi: [Rgb; 16],
+    /// User's cursor (shape + blink), reapplied when the model is rebuilt.
+    cursor_style: CursorStyle,
+    /// Appearance > font: row height multiple, extra px per cell, weights,
+    /// bold-as-bright, ligatures. cell_w/cell_h already include the spacing.
+    line_height: f64,
+    letter_spacing: f64,
+    weight: gtk::pango::Weight,
+    weight_bold: gtk::pango::Weight,
+    bold_is_bright: bool,
+    ligatures: bool,
+}
+
+fn parse_weight(s: Option<&str>, default: gtk::pango::Weight) -> gtk::pango::Weight {
+    use gtk::pango::Weight;
+    match s {
+        Some("normal") => Weight::Normal,
+        Some("500") => Weight::Medium,
+        Some("600") => Weight::Semibold,
+        Some("bold") => Weight::Bold,
+        _ => default,
+    }
+}
+
+impl GridStyle {
+    /// Where a glyph sits inside its cell, mirroring xterm's WebGL renderer:
+    /// horizontally floor(letterSpacing / 2), vertically centred when the
+    /// line height exceeds 1 (the natural height is cell_h / lineHeight).
+    fn glyph_offset(&self) -> (f64, f64) {
+        let x = (self.letter_spacing / 2.0).floor().max(0.0);
+        let y = if self.line_height > 1.0 {
+            ((self.cell_h - self.cell_h / self.line_height) / 2.0)
+                .round()
+                .max(0.0)
+        } else {
+            0.0
+        };
+        (x, y)
+    }
 }
 
 struct GridModel {
@@ -117,6 +157,9 @@ struct GridModel {
     /// side mirrors xterm's viewport offset into this model, so both
     /// histories must hold the same number of lines.
     history: Mutex<usize>,
+    /// A redraw is already scheduled on the main loop: feed chunks arriving
+    /// before it runs coalesce into it (cleared right before queueing the draw).
+    dirty: AtomicBool,
 }
 
 /// Lines the model's byte stream up with xterm's. The PTY reader feeds this
@@ -125,29 +168,30 @@ struct GridModel {
 /// misses bytes the model has already applied; blindly rebuilding from it
 /// would lose them forever (stale prompts resurrected, fresh output dropped).
 /// Both consumers count the same absolute passthrough-byte offset, and the
-/// model keeps a capped ring of recent bytes so a rebuild can replay exactly
-/// the span the dump hasn't seen: rebuild(state@J) + ring[J..rx_pos] ==
-/// state@rx_pos, byte-exact.
+/// PTY session's capped replay buffer (the single copy of recent bytes) lets
+/// a rebuild replay exactly the span the dump hasn't seen:
+/// rebuild(state@J) + replay[J..rx_pos] == state@rx_pos, byte-exact.
 struct StreamSync {
     /// Absolute offset of the next byte expected from the broadcast feed.
     rx_pos: u64,
     /// Everything below this absolute offset is already in the model —
     /// feed chunks under it are skipped (covered by a dump rebuild).
     applied: u64,
-    /// Absolute offset of ring[0].
-    ring_base: u64,
-    ring: Vec<u8>,
     /// The broadcast lagged (chunks lost, byte counts unknowable): offsets
     /// are re-anchored on the next dump rebuild.
     lagged: bool,
 }
 
-/// Ring capacity: must comfortably cover the bytes a shell can emit between
-/// xterm serializing its buffer and the rebuild applying it (milliseconds).
-const STREAM_RING_CAP: usize = 256 * 1024;
-
 impl GridModel {
-    fn color(&self, style: &GridStyle, color: Color, is_fg: bool) -> Rgb {
+    fn color(&self, style: &GridStyle, color: Color, is_fg: bool, bright: bool) -> Rgb {
+        // Bold text in ANSI 0-7 moves to 8-15 (xterm's drawBoldTextInBrightColors).
+        let color = match color {
+            Color::Named(named) if bright && (named as usize) < 8 => {
+                return style.ansi[named as usize + 8]
+            }
+            Color::Indexed(i) if bright && i < 8 => return style.ansi[i as usize + 8],
+            c => c,
+        };
         match color {
             Color::Spec(rgb) => (
                 rgb.r as f64 / 255.0,
@@ -226,9 +270,97 @@ thread_local! {
         std::cell::RefCell::new((0, HashMap::new()));
 }
 
+thread_local! {
+    /// Main-thread cache of the (normal, bold) pango descriptions, rebuilt
+    /// only when the family string or pixel size change.
+    static FONT_DESCS: std::cell::RefCell<Option<FontDescsEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// (family, px bits, weight, bold weight, normal desc, bold desc)
+type FontDescsEntry = (
+    String,
+    u64,
+    i32,
+    i32,
+    gtk::pango::FontDescription,
+    gtk::pango::FontDescription,
+);
+
+fn font_descs(style: &GridStyle) -> (gtk::pango::FontDescription, gtk::pango::FontDescription) {
+    use gtk::glib::translate::IntoGlib;
+    FONT_DESCS.with(|c| {
+        let mut c = c.borrow_mut();
+        let bits = style.font_px.to_bits();
+        let (w, wb) = (style.weight.into_glib(), style.weight_bold.into_glib());
+        if let Some((fam, px, cw, cwb, d, b)) = c.as_ref() {
+            if *fam == style.font_family && *px == bits && *cw == w && *cwb == wb {
+                return (d.clone(), b.clone());
+            }
+        }
+        // set_family, NOT from_string: pango parses trailing words of the
+        // string as style/size hints ("MesloLGS NF" -> family "MesloLGS" +
+        // unknown "NF") and silently falls back to a font without the
+        // nerd/powerline glyphs.
+        let mut desc = gtk::pango::FontDescription::new();
+        desc.set_family(&style.font_family);
+        desc.set_absolute_size(style.font_px * gtk::pango::SCALE as f64);
+        desc.set_weight(style.weight);
+        let mut bold = desc.clone();
+        bold.set_weight(style.weight_bold);
+        *c = Some((
+            style.font_family.clone(),
+            bits,
+            w,
+            wb,
+            desc.clone(),
+            bold.clone(),
+        ));
+        (desc, bold)
+    })
+}
+
+/// LUME_GRID_DEBUG, read once (it used to be re-read per chunk and per frame).
+fn debug_enabled() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("LUME_GRID_DEBUG").is_some())
+}
+
 fn models() -> &'static Mutex<HashMap<u64, Arc<GridModel>>> {
     static MODELS: OnceLock<Mutex<HashMap<u64, Arc<GridModel>>>> = OnceLock::new();
     MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Blink phase of the focused cursor (shared by every pane, like xterm's).
+static CURSOR_ON: AtomicBool = AtomicBool::new(true);
+/// "Blinking cursor" setting, refreshed on every attach so toggling it in
+/// Settings applies live (the blink timer itself runs for the app's lifetime).
+static BLINK: AtomicBool = AtomicBool::new(true);
+/// Last PTY output (ms since `clock()` origin): the cursor stays solid while
+/// the user types or output scrolls, like every other terminal.
+static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+const BLINK_MS: u64 = 530;
+
+fn clock_ms() -> u64 {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Keep the cursor visible right now and restart the blink phase.
+fn cursor_activity() {
+    LAST_ACTIVITY_MS.store(clock_ms(), Ordering::Relaxed);
+    CURSOR_ON.store(true, Ordering::Relaxed);
+}
+
+fn parse_cursor_shape(s: Option<&str>) -> CursorShape {
+    match s {
+        Some("bar") => CursorShape::Beam,
+        Some("underline") => CursorShape::Underline,
+        _ => CursorShape::Block,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,7 +370,6 @@ fn models() -> &'static Mutex<HashMap<u64, Arc<GridModel>>> {
 thread_local! {
     /// The toplevel we hooked (main thread only).
     static HOOKED: RefCell<Option<gtk::ApplicationWindow>> = const { RefCell::new(None) };
-    static CURSOR_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Origin of the WebKitWebView inside the toplevel, refreshed on every
     /// draw pass. (0,0) on X11 where the webview fills the window; non-zero
     /// under Wayland, where GTK's client-side decorations (header bar +
@@ -261,10 +392,7 @@ fn wayland_backend_active() -> bool {
         // on it while GDK picked wayland would paint an invisible pane.
         Ok(b) if !b.trim().is_empty() => b.contains("wayland"),
         // GDK's own default: wayland when available, else x11.
-        _ => {
-            std::env::var_os("WAYLAND_DISPLAY").is_some()
-                && std::env::var_os("DISPLAY").is_none()
-        }
+        _ => std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none(),
     }
 }
 
@@ -313,13 +441,7 @@ fn queue_draw_area_dom(win: &gtk::ApplicationWindow, x: i32, y: i32, w: i32, h: 
 /// through until WebKit happens to recomposite (a gray veil flickering over
 /// an open context menu, every cursor blink / PTY chunk). Only the pieces the
 /// grid will actually repaint are invalidated.
-fn queue_draw_area_minus_overlays(
-    win: &gtk::ApplicationWindow,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-) {
+fn queue_draw_area_minus_overlays(win: &gtk::ApplicationWindow, x: i32, y: i32, w: i32, h: i32) {
     let overlays: Vec<(i32, i32, i32, i32)> = OVERLAY_RECTS.lock().clone();
     let mut pieces: Vec<(i32, i32, i32, i32)> = vec![(x, y, w, h)];
     for (ox, oy, ow, oh) in overlays {
@@ -359,13 +481,6 @@ fn queue_draw_area_minus_overlays(
     }
 }
 
-/// Redraw request sent from the feed task to the main thread.
-/// `None` lines = full redraw of the pane rect.
-struct Redraw {
-    id: u64,
-    lines: Option<Vec<(usize, usize)>>,
-}
-
 /// Queue a repaint of a model's rect on the toplevel (main thread).
 /// Always full-rect: per-line strips painted while cell metrics/rects churn
 /// (pane resize) land at inconsistent offsets and nothing ever repaints
@@ -383,28 +498,21 @@ fn queue_model_redraw(model: &GridModel, _lines: Option<&[(usize, usize)]>) {
     });
 }
 
-fn ensure_glib_bridge() -> std::sync::mpsc::Sender<Redraw> {
-    static TX: OnceLock<std::sync::mpsc::Sender<Redraw>> = OnceLock::new();
-    TX.get_or_init(|| {
-        #[allow(deprecated)] // fine on glib 0.18
-        let (gtx, grx) = gtk::glib::MainContext::channel::<Redraw>(gtk::glib::Priority::HIGH);
-        grx.attach(None, move |req: Redraw| {
-            if let Some(model) = models().lock().get(&req.id).cloned() {
-                queue_model_redraw(&model, req.lines.as_deref());
-            }
-            gtk::glib::ControlFlow::Continue
-        });
-        let (tx, rx) = std::sync::mpsc::channel::<Redraw>();
-        std::thread::spawn(move || {
-            while let Ok(req) = rx.recv() {
-                if gtx.send(req).is_err() {
-                    break;
-                }
-            }
-        });
-        tx
-    })
-    .clone()
+/// Schedule one redraw of `model` on the GTK main loop unless one is already
+/// pending (callable from any thread, never blocks). Data landing after the
+/// flag is cleared schedules a new redraw, so no update is ever lost.
+fn request_redraw(model: &Arc<GridModel>, id: u64) {
+    if model.dirty.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let model = model.clone();
+    gtk::glib::MainContext::default().invoke_with_priority(gtk::glib::Priority::HIGH, move || {
+        model.dirty.store(false, Ordering::Release);
+        let current = models().lock().get(&id).cloned();
+        if let Some(current) = current {
+            queue_model_redraw(&current, None);
+        }
+    });
 }
 
 thread_local! {
@@ -450,7 +558,7 @@ fn apply_window_bg(gtk_window: &gtk::ApplicationWindow, bg: Rgb) {
 /// children (webview included) — same effect as an overlay widget, but with
 /// ZERO hierarchy changes, so input focus and wry's assumptions are untouched.
 /// Also starts the shared cursor-blink timer.
-fn ensure_draw_hook(window: &tauri::WebviewWindow, blink: bool) -> bool {
+fn ensure_draw_hook(window: &tauri::WebviewWindow) -> bool {
     if HOOKED.with(|h| h.borrow().is_some()) {
         return true;
     }
@@ -463,12 +571,7 @@ fn ensure_draw_hook(window: &tauri::WebviewWindow, blink: bool) -> bool {
     // seen (run() prefers x11/XWayland for this reason; landing here means
     // pure Wayland without X). Decline: the attach command errors and the
     // frontend keeps xterm.js visible as the painter.
-    if gtk_window
-        .display()
-        .type_()
-        .name()
-        .contains("Wayland")
-    {
+    if gtk_window.display().type_().name().contains("Wayland") {
         eprintln!(
             "[native-grid] GDK Wayland backend: native grid unavailable \
              (WebKit composites via a subsurface) — using the web renderer"
@@ -494,8 +597,8 @@ fn ensure_draw_hook(window: &tauri::WebviewWindow, blink: bool) -> bool {
             cr.scale(k, k);
         }
         let list: Vec<Arc<GridModel>> = models().lock().values().cloned().collect();
-        let cursor_on = CURSOR_ON.with(|c| c.get());
-        let debug = std::env::var_os("LUME_GRID_DEBUG").is_some();
+        let cursor_on = CURSOR_ON.load(Ordering::Relaxed);
+        let debug = debug_enabled();
         let t0 = debug.then(std::time::Instant::now);
         for model in list {
             if !*model.visible.lock() {
@@ -526,21 +629,27 @@ fn ensure_draw_hook(window: &tauri::WebviewWindow, blink: bool) -> bool {
                 cr.arc(fx + r, fy + r, r, PI, PI + FRAC_PI_2);
                 cr.close_path();
             }
-            for &(ox, oy, ow, oh) in OVERLAY_RECTS.lock().iter() {
-                let ix = ox.max(x);
-                let iy = oy.max(y);
-                let ix2 = (ox + ow).min(x + w);
-                let iy2 = (oy + oh).min(y + h);
-                if ix2 > ix && iy2 > iy {
-                    cr.rectangle(ix as f64, iy as f64, (ix2 - ix) as f64, (iy2 - iy) as f64);
-                }
+            let clipped: Vec<(i32, i32, i32, i32)> = OVERLAY_RECTS
+                .lock()
+                .iter()
+                .filter_map(|&(ox, oy, ow, oh)| {
+                    let ix = ox.max(x);
+                    let iy = oy.max(y);
+                    let ix2 = (ox + ow).min(x + w);
+                    let iy2 = (oy + oh).min(y + h);
+                    (ix2 > ix && iy2 > iy).then_some((ix, iy, ix2 - ix, iy2 - iy))
+                })
+                .collect();
+            // Even-odd only subtracts each point once: two overlapping
+            // overlays (a dialog over the settings panel) would cancel out
+            // and the grid would paint over both. Feed disjoint rects.
+            for (ix, iy, iw, ih) in disjoint_union(&clipped) {
+                cr.rectangle(ix as f64, iy as f64, iw as f64, ih as f64);
             }
             cr.clip();
             cr.set_fill_rule(gtk::cairo::FillRule::Winding);
             cr.translate(x as f64, y as f64);
-            let clip = cr
-                .clip_extents()
-                .unwrap_or((0.0, 0.0, w as f64, h as f64));
+            let clip = cr.clip_extents().unwrap_or((0.0, 0.0, w as f64, h as f64));
             draw_grid(
                 &model,
                 cursor_on,
@@ -567,22 +676,32 @@ fn ensure_draw_hook(window: &tauri::WebviewWindow, blink: bool) -> bool {
         }
         Some(false.to_value())
     });
-    if blink {
-        gtk::glib::timeout_add_local(std::time::Duration::from_millis(530), move || {
-            CURSOR_ON.with(|c| c.set(!c.get()));
-            let list: Vec<Arc<GridModel>> = models().lock().values().cloned().collect();
-            for model in list {
-                if *model.focused.lock() && *model.visible.lock() {
-                    let row = {
-                        let term = model.term.lock();
-                        term.renderable_content().cursor.point.line.0.max(0) as usize
-                    };
-                    queue_model_redraw(&model, Some(&[(row, row)]));
-                }
+    // Always running: the blink setting is read on every tick, so it can be
+    // switched on/off from Settings without a restart. With blinking off (or
+    // right after output/typing) the phase is pinned to "on" and nothing is
+    // redrawn.
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(BLINK_MS), move || {
+        let recent = clock_ms().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < BLINK_MS;
+        let next = if BLINK.load(Ordering::Relaxed) && !recent {
+            !CURSOR_ON.load(Ordering::Relaxed)
+        } else {
+            true
+        };
+        if CURSOR_ON.swap(next, Ordering::Relaxed) == next {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        let list: Vec<Arc<GridModel>> = models().lock().values().cloned().collect();
+        for model in list {
+            if *model.focused.lock() && *model.visible.lock() {
+                let row = {
+                    let term = model.term.lock();
+                    term.renderable_content().cursor.point.line.0.max(0) as usize
+                };
+                queue_model_redraw(&model, Some(&[(row, row)]));
             }
-            gtk::glib::ControlFlow::Continue
-        });
-    }
+        }
+        gtk::glib::ControlFlow::Continue
+    });
     HOOKED.with(|h| *h.borrow_mut() = Some(gtk_window));
     true
 }
@@ -590,6 +709,79 @@ fn ensure_draw_hook(window: &tauri::WebviewWindow, blink: bool) -> bool {
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
+
+type GlyphCell = (f64, f64, char, Rgb, f64, bool); // (x, y, ch, fg, alpha, bold)
+
+/// Ligature path: consecutive ASCII glyphs of one row sharing color, dimming
+/// and weight are shaped together as one pango layout (so the font's
+/// ligatures form). Any other char is its own run, and each run starts on its
+/// cell's x, which keeps the text on the grid even if advances drift.
+fn draw_runs(
+    cr: &gtk::cairo::Context,
+    glyphs: &[GlyphCell],
+    descs: (&gtk::pango::FontDescription, &gtk::pango::FontDescription),
+    font_opts: &gtk::cairo::FontOptions,
+    cell: (f64, f64),
+    off: (f64, f64),
+    scale: (f64, f64),
+) {
+    let (cell_w, _cell_h) = cell;
+    cr.save().ok();
+    cr.set_font_options(font_opts);
+    let layout = pangocairo::functions::create_layout(cr);
+    // Keep runs on the grid: when the cell is wider than the font's natural
+    // advance (letter spacing, or a fallback face), pad every glyph by the
+    // difference. Pango turns ligatures off under letter spacing — the same
+    // trade-off every terminal makes — but text no longer drifts.
+    let spacing_attrs = |desc: &gtk::pango::FontDescription| {
+        layout.set_font_description(Some(desc));
+        layout.set_text("M");
+        let adv = layout.extents().1.width() as f64 / gtk::pango::SCALE as f64;
+        let extra = cell_w - adv;
+        let attrs = gtk::pango::AttrList::new();
+        if extra.abs() > 0.05 {
+            attrs.insert(gtk::pango::AttrInt::new_letter_spacing(
+                (extra * gtk::pango::SCALE as f64).round() as i32,
+            ));
+        }
+        attrs
+    };
+    let attrs = (spacing_attrs(descs.0), spacing_attrs(descs.1));
+    let mut i = 0;
+    while i < glyphs.len() {
+        let (cx, cy, ch0, fg, alpha, bold) = glyphs[i];
+        let mut text = String::new();
+        text.push(ch0);
+        let mut j = i + 1;
+        if ch0.is_ascii_graphic() {
+            while j < glyphs.len() {
+                let (nx, ny, nch, nfg, nalpha, nbold) = glyphs[j];
+                let prev_x = glyphs[j - 1].0;
+                if !nch.is_ascii_graphic()
+                    || ny != cy
+                    || nfg != fg
+                    || nalpha != alpha
+                    || nbold != bold
+                    || (nx - prev_x - cell_w).abs() > 0.01
+                {
+                    break;
+                }
+                text.push(nch);
+                j += 1;
+            }
+        }
+        layout.set_font_description(Some(if bold { descs.1 } else { descs.0 }));
+        layout.set_attributes(Some(if bold { &attrs.1 } else { &attrs.0 }));
+        layout.set_text(&text);
+        let sx = (cx * scale.0).round() / scale.0 + off.0;
+        let sy = (cy * scale.1).round() / scale.1 + off.1;
+        cr.set_source_rgba(fg.0, fg.1, fg.2, alpha);
+        cr.move_to(sx, sy);
+        pangocairo::functions::show_layout(cr, &layout);
+        i = j;
+    }
+    cr.restore().ok();
+}
 
 fn draw_grid(
     model: &GridModel,
@@ -605,6 +797,9 @@ fn draw_grid(
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let cursor = content.cursor.point;
+    // Hidden when the app turned the cursor off (DECTCEM: vim, htop, fzf,
+    // TUIs); otherwise the app's DECSCUSR shape, or the user's default.
+    let cursor_shape = content.cursor.shape;
     let (cell_w, cell_h) = (style.cell_w, style.cell_h);
 
     // Degenerate metrics (hidden pane attached at 0x0) would turn the row
@@ -614,7 +809,14 @@ fn draw_grid(
         return;
     }
     let rows_total = term.screen_lines() as i32;
-    let holes = model.holes.lock().clone();
+    // Hole rows as a per-pass lookup table (rows_total + 1 covers last_row).
+    let mut hole_rows = vec![false; rows_total.max(0) as usize + 1];
+    for &r in model.holes.lock().iter() {
+        if let Some(slot) = hole_rows.get_mut(r) {
+            *slot = true;
+        }
+    }
+    let is_hole = |row: i32| hole_rows.get(row.max(0) as usize).copied().unwrap_or(false);
     let selection = *model.selection.lock();
     let first_row = ((clip.1 / cell_h).floor().max(0.0) as i32).min(rows_total);
     let last_row = (((clip.1 + clip.3) / cell_h).ceil() as i32).clamp(0, rows_total);
@@ -623,35 +825,14 @@ fn draw_grid(
     // untouched and show the web layer through.
     cr.set_source_rgb(style.bg.0, style.bg.1, style.bg.2);
     for row in first_row..=last_row {
-        if holes.contains(&(row.max(0) as usize)) {
+        if is_hole(row) {
             continue;
         }
         cr.rectangle(clip.0, row as f64 * cell_h, clip.2, cell_h + 0.5);
     }
     let _ = cr.fill();
 
-    let layout = pangocairo::functions::create_layout(cr);
-    // set_family, NOT from_string: pango parses trailing words of the string
-    // as style/size hints ("MesloLGS NF" -> family "MesloLGS" + unknown "NF")
-    // and silently falls back to a font without the nerd/powerline glyphs.
-    let mut desc = gtk::pango::FontDescription::new();
-    // Secondary family matches the web renderer's tail fallback: icon
-    // codepoints missing from the user's font resolve to Unifont CSUR's
-    // real glyphs instead of Unifont Sample's hex-boxes ("tofu").
-    // `monospace` closes the list: if NOTHING in the user's stack resolves,
-    // fontconfig's generic substitution can hand back a proportional face,
-    // whose advances have nothing to do with the cell grid xterm measured.
-    // (The frontend strips the CSS generics, so the stack can come in empty.)
-    let family = if style.font.trim().is_empty() {
-        "Unifont CSUR,monospace".to_string()
-    } else {
-        format!("{},Unifont CSUR,monospace", style.font)
-    };
-    desc.set_family(&family);
-    desc.set_absolute_size(style.font_px * gtk::pango::SCALE as f64);
-    layout.set_font_description(Some(&desc));
-    let mut bold_desc = desc.clone();
-    bold_desc.set_weight(gtk::pango::Weight::Bold);
+    let (desc, bold_desc) = font_descs(&style);
 
     // Two passes over the viewport, both O(visible cells) but with the
     // per-cell overhead stripped: pass 1 merges contiguous same-color
@@ -660,9 +841,12 @@ fn draw_grid(
     // font description when the bold state actually changes. This is what
     // keeps selection drags smooth on slower machines.
     let focused = *model.focused.lock();
-    let debug = std::env::var_os("LUME_GRID_DEBUG").is_some();
+    let bold_bright = style.bold_is_bright;
+    let debug = debug_enabled();
     let mut glyphs: Vec<(f64, f64, char, Rgb, f64, bool)> = Vec::with_capacity(512);
     let mut underlines: Vec<(f64, f64, f64, Rgb)> = Vec::new();
+    // OSC 8 hyperlinks: dotted underline.
+    let mut link_lines: Vec<(f64, f64, f64, Rgb)> = Vec::new();
     // Current background run: (row, start_x, end_x, color).
     let mut run: Option<(i32, f64, f64, Rgb)> = None;
     fn flush_run(cr: &gtk::cairo::Context, run: &mut Option<(i32, f64, f64, Rgb)>, cell_h: f64) {
@@ -675,7 +859,7 @@ fn draw_grid(
 
     for indexed in content.display_iter {
         let row = indexed.point.line.0 + offset;
-        if row < first_row || row > last_row || holes.contains(&(row.max(0) as usize)) {
+        if row < first_row || row > last_row || is_hole(row) {
             continue;
         }
         let col = indexed.point.column.0;
@@ -689,8 +873,13 @@ fn draw_grid(
         let cw = if wide { cell_w * 2.0 } else { cell_w };
 
         let (mut fg, mut bg) = (
-            model.color(&style, cell.fg, true),
-            model.color(&style, cell.bg, false),
+            model.color(
+                &style,
+                cell.fg,
+                true,
+                bold_bright && cell.flags.contains(Flags::BOLD),
+            ),
+            model.color(&style, cell.bg, false, false),
         );
         if cell.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
@@ -714,6 +903,7 @@ fn draw_grid(
         }
         let is_cursor = cursor_on
             && focused
+            && cursor_shape == CursorShape::Block
             && offset == 0
             && indexed.point.line == cursor.line
             && indexed.point.column == cursor.column;
@@ -724,9 +914,7 @@ fn draw_grid(
 
         if bg != style.bg {
             match &mut run {
-                Some((rrow, _, ex, rc))
-                    if *rrow == row && *rc == bg && (cx - *ex).abs() < 0.01 =>
-                {
+                Some((rrow, _, ex, rc)) if *rrow == row && *rc == bg && (cx - *ex).abs() < 0.01 => {
                     *ex = cx + cw;
                 }
                 _ => {
@@ -756,10 +944,12 @@ fn draw_grid(
         if cell.flags.contains(Flags::UNDERLINE) {
             underlines.push((cx, cy, cw, fg));
         }
+        if cell.hyperlink().is_some() {
+            link_lines.push((cx, cy, cw, fg));
+        }
     }
     flush_run(cr, &mut run, cell_h);
 
-    let _ = &layout; // direct-drawing fallback below builds its own layouts
     // Effective CSS→device ratio: the surface's integer scale × the page's
     // fractional zoom (the cr is cr.scale(k)-ed by the hook). Rasterizing
     // the glyph surfaces at THIS scale keeps text crisp under Xft.dpi.
@@ -788,6 +978,19 @@ fn draw_grid(
         }
         o
     };
+    let (off_x, off_y) = style.glyph_offset();
+    if style.ligatures {
+        draw_runs(
+            cr,
+            &glyphs,
+            (&desc, &bold_desc),
+            &glyph_font_opts,
+            (cell_w, cell_h),
+            (off_x, off_y),
+            scale,
+        );
+        glyphs.clear();
+    }
     GLYPH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let gen = GLYPH_GEN.load(std::sync::atomic::Ordering::Relaxed);
@@ -796,6 +999,7 @@ fn draw_grid(
             cache.1.clear();
         }
         for (cx, cy, ch, fg, alpha, bold) in glyphs {
+            // `ligatures` replaces this per-char path (glyphs is drained above).
             let key = (
                 ch,
                 (
@@ -806,36 +1010,38 @@ fn draw_grid(
                 alpha < 1.0,
                 bold,
             );
-            if !cache.1.contains_key(&key) {
-                let sw = ((cell_w * 2.0 + 2.0) * scale.0).ceil() as i32;
-                let sh = ((cell_h + 2.0) * scale.1).ceil() as i32;
-                // Similar surface, NOT an ImageSurface: it lives on the same
-                // backend as the draw target (X server side), so the blit is
-                // a server-side composite instead of a pixel upload per
-                // glyph per frame.
-                let Ok(surf) = cr.target().create_similar(
-                    gtk::cairo::Content::ColorAlpha,
-                    sw,
-                    sh,
-                ) else {
-                    continue;
-                };
-                surf.set_device_scale(scale.0, scale.1);
-                if let Ok(gcr) = gtk::cairo::Context::new(&surf) {
-                    // Before create_layout: pango_cairo_create_layout() snapshots
-                    // the context's font options into the layout's context.
-                    gcr.set_font_options(&glyph_font_opts);
-                    let l = pangocairo::functions::create_layout(&gcr);
-                    l.set_font_description(Some(if bold { &bold_desc } else { &desc }));
-                    let mut buf = [0u8; 4];
-                    l.set_text(ch.encode_utf8(&mut buf));
-                    gcr.set_source_rgba(fg.0, fg.1, fg.2, alpha);
-                    gcr.move_to(0.0, 0.0);
-                    pangocairo::functions::show_layout(&gcr, &l);
+            let surf = match cache.1.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let sw = ((cell_w * 2.0 + 2.0) * scale.0).ceil() as i32;
+                    let sh = ((cell_h + 2.0) * scale.1).ceil() as i32;
+                    // Similar surface, NOT an ImageSurface: it lives on the same
+                    // backend as the draw target (X server side), so the blit is
+                    // a server-side composite instead of a pixel upload per
+                    // glyph per frame.
+                    let Ok(surf) =
+                        cr.target()
+                            .create_similar(gtk::cairo::Content::ColorAlpha, sw, sh)
+                    else {
+                        continue;
+                    };
+                    surf.set_device_scale(scale.0, scale.1);
+                    if let Ok(gcr) = gtk::cairo::Context::new(&surf) {
+                        // Before create_layout: pango_cairo_create_layout() snapshots
+                        // the context's font options into the layout's context.
+                        gcr.set_font_options(&glyph_font_opts);
+                        let l = pangocairo::functions::create_layout(&gcr);
+                        l.set_font_description(Some(if bold { &bold_desc } else { &desc }));
+                        let mut buf = [0u8; 4];
+                        l.set_text(ch.encode_utf8(&mut buf));
+                        gcr.set_source_rgba(fg.0, fg.1, fg.2, alpha);
+                        gcr.move_to(off_x, off_y);
+                        pangocairo::functions::show_layout(&gcr, &l);
+                    }
+                    slot.insert(surf)
                 }
-                cache.1.insert(key, surf);
-            }
-            let surf = &cache.1[&key];
+            };
+            let surf = &*surf;
             // Snap to device pixels: blitting at a fractional offset would
             // resample (blurry glyphs). ±0.5 px of jitter is the standard
             // glyph-atlas trade-off every terminal makes.
@@ -853,8 +1059,96 @@ fn draw_grid(
         cr.rectangle(cx, cy + cell_h - 1.5, cw, 1.0);
         let _ = cr.fill();
     }
+    if !link_lines.is_empty() {
+        cr.save().ok();
+        cr.set_line_width(1.0);
+        cr.set_dash(&[1.0, 2.0], 0.0);
+        for (cx, cy, cw, fg) in link_lines {
+            cr.set_source_rgb(fg.0, fg.1, fg.2);
+            cr.move_to(cx, cy + cell_h - 1.0);
+            cr.line_to(cx + cw, cy + cell_h - 1.0);
+            let _ = cr.stroke();
+        }
+        cr.restore().ok();
+    }
+
+    // Non-block cursors are stroked over the glyphs (the block one swaps the
+    // cell colors in the background pass above). An unfocused pane shows a
+    // hollow block, never blinking, so you can still see where it is.
+    let crow = cursor.line.0 + offset;
+    if offset == 0
+        && cursor_shape != CursorShape::Hidden
+        && crow >= first_row
+        && crow <= last_row
+        && !is_hole(crow)
+    {
+        let shape = if focused {
+            cursor_shape
+        } else {
+            CursorShape::HollowBlock
+        };
+        let wide = term.grid()[cursor].flags.contains(Flags::WIDE_CHAR);
+        let cw = if wide { cell_w * 2.0 } else { cell_w };
+        let (x, y) = (cursor.column.0 as f64 * cell_w, crow as f64 * cell_h);
+        let c = style.cursor;
+        cr.set_source_rgb(c.0, c.1, c.2);
+        let visible = !focused || cursor_on;
+        match shape {
+            CursorShape::Beam if visible => {
+                cr.rectangle(x, y, 2.0, cell_h);
+                let _ = cr.fill();
+            }
+            CursorShape::Underline if visible => {
+                cr.rectangle(x, y + cell_h - 2.0, cw, 2.0);
+                let _ = cr.fill();
+            }
+            CursorShape::HollowBlock if visible => {
+                cr.set_line_width(1.0);
+                cr.rectangle(x + 0.5, y + 0.5, cw - 1.0, cell_h - 1.0);
+                let _ = cr.stroke();
+            }
+            _ => {}
+        }
+    }
 
     draw_scrollbar(cr, &term, &style, pane);
+}
+
+/// Union of (x, y, w, h) rects as disjoint rects: split into horizontal
+/// bands at every edge, merge the covered x-intervals within each band.
+fn disjoint_union(rects: &[(i32, i32, i32, i32)]) -> Vec<(i32, i32, i32, i32)> {
+    if rects.len() < 2 {
+        return rects.to_vec();
+    }
+    let mut ys: Vec<i32> = rects.iter().flat_map(|r| [r.1, r.1 + r.3]).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut out = Vec::new();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut xs: Vec<(i32, i32)> = rects
+            .iter()
+            .filter(|r| r.1 <= y0 && r.1 + r.3 >= y1)
+            .map(|r| (r.0, r.0 + r.2))
+            .collect();
+        xs.sort_unstable();
+        let mut cur: Option<(i32, i32)> = None;
+        for (a, b) in xs {
+            match cur {
+                Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+                _ => {
+                    if let Some((ca, cb)) = cur {
+                        out.push((ca, y0, cb - ca, y1 - y0));
+                    }
+                    cur = Some((a, b));
+                }
+            }
+        }
+        if let Some((ca, cb)) = cur {
+            out.push((ca, y0, cb - ca, y1 - y0));
+        }
+    }
+    out
 }
 
 fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -932,38 +1226,29 @@ fn spawn_feed(
     model: Arc<GridModel>,
     id: u64,
     generation: u64,
-    mut rx: tokio::sync::broadcast::Receiver<Vec<u8>>,
+    mut rx: tokio::sync::broadcast::Receiver<crate::pty::Chunk>,
 ) {
-    let tx = move || -> Option<std::sync::mpsc::Sender<Redraw>> {
-        let (otx, orx) = std::sync::mpsc::channel();
-        let _ = window.run_on_main_thread(move || {
-            let _ = otx.send(ensure_glib_bridge());
-        });
-        orx.recv().ok()
-    };
     tauri::async_runtime::spawn(async move {
-        let Some(tx) = tx() else { return };
         loop {
             match rx.recv().await {
-                Ok(bytes) => {
+                Ok(chunk) => {
+                    let bytes = chunk.data;
                     if *model.generation.lock() != generation {
                         break; // replaced by a newer attach/resync
                     }
-                    if std::env::var_os("LUME_GRID_DEBUG").is_some() {
+                    if debug_enabled() {
                         eprintln!("[grid-feed] id={id} +{}B", bytes.len());
                     }
                     {
                         let mut term = model.term.lock();
                         let mut parser = model.parser.lock();
                         let mut st = model.stream.lock();
-                        let start = st.rx_pos;
-                        st.ring.extend_from_slice(&bytes);
-                        let overflow = st.ring.len().saturating_sub(STREAM_RING_CAP);
-                        if overflow > 0 {
-                            st.ring.drain(..overflow);
-                            st.ring_base += overflow as u64;
-                        }
-                        st.rx_pos = start + bytes.len() as u64;
+                        // The chunk carries its true offset: stays exact
+                        // even after a lag lost some chunks.
+                        let start = chunk.start;
+                        // Never backwards: a resync may already have
+                        // replayed past this chunk.
+                        st.rx_pos = st.rx_pos.max(start + bytes.len() as u64);
                         // Skip any prefix a dump rebuild already covered.
                         if st.rx_pos > st.applied {
                             let skip = st.applied.saturating_sub(start) as usize;
@@ -972,13 +1257,17 @@ fn spawn_feed(
                             term.reset_damage();
                         }
                     }
-                    if tx.send(Redraw { id, lines: None }).is_err() {
-                        break;
+                    if *model.focused.lock() {
+                        cursor_activity();
                     }
+                    request_redraw(&model, id);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     model.stream.lock().lagged = true;
-                    let _ = tx.send(Redraw { id, lines: None });
+                    // The model lost bytes and stays corrupt until a dump
+                    // rebuild: ask the frontend to send one.
+                    let _ = window.emit("grid:resync", serde_json::json!({ "id": id }));
+                    request_redraw(&model, id);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1004,9 +1293,16 @@ pub fn native_grid_attach(
     font_family: String,
     font_px: f64,
     cursor_blink: bool,
+    cursor_style: Option<String>,
     history: u32,
     theme: GridTheme,
     dpr: Option<f64>,
+    line_height: Option<f64>,
+    letter_spacing: Option<f64>,
+    font_weight: Option<String>,
+    font_weight_bold: Option<String>,
+    bold_is_bright: Option<bool>,
+    ligatures: Option<bool>,
 ) -> Result<(), String> {
     *PAGE_DPR.lock() = dpr.unwrap_or(1.0).max(0.5);
     // Mirror of run()'s backend policy: on the GDK Wayland backend the grid
@@ -1020,34 +1316,94 @@ pub fn native_grid_attach(
         .get_webview_window("main")
         .ok_or("main window not found")?;
     let (snapshot, snap_end, rx) = pty_state.attach(id).ok_or("unknown pty id")?;
-    // Font/theme changes re-attach every pane: retire the cached glyphs.
-    GLYPH_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let cols = (cols as usize).max(2);
     let rows = (rows as usize).max(2);
     let style = GridStyle {
         // Prefer xterm's exact cell metrics so both renderings share one
         // glyph grid; fall back to the rect division when unknown.
-        cell_w: if cell_w > 0.5 { cell_w } else { width as f64 / cols as f64 },
-        cell_h: if cell_h > 0.5 { cell_h } else { height as f64 / rows as f64 },
-        font: font_family,
+        cell_w: if cell_w > 0.5 {
+            cell_w
+        } else {
+            width as f64 / cols as f64
+        },
+        cell_h: if cell_h > 0.5 {
+            cell_h
+        } else {
+            height as f64 / rows as f64
+        },
+        // Secondary family matches the web renderer's tail fallback: icon
+        // codepoints missing from the user's font resolve to Unifont CSUR's
+        // real glyphs instead of Unifont Sample's hex-boxes ("tofu").
+        // `monospace` closes the list: if NOTHING in the user's stack
+        // resolves, fontconfig's generic substitution can hand back a
+        // proportional face, whose advances have nothing to do with the cell
+        // grid xterm measured. (The frontend strips the CSS generics, so the
+        // stack can come in empty.)
+        font_family: if font_family.trim().is_empty() {
+            "Unifont CSUR,monospace".to_string()
+        } else {
+            format!("{font_family},Unifont CSUR,monospace")
+        },
         font_px,
+        line_height: line_height.unwrap_or(1.0).clamp(1.0, 2.0),
+        letter_spacing: letter_spacing.unwrap_or(0.0).clamp(-2.0, 10.0),
+        weight: parse_weight(font_weight.as_deref(), gtk::pango::Weight::Normal),
+        weight_bold: parse_weight(font_weight_bold.as_deref(), gtk::pango::Weight::Bold),
+        bold_is_bright: bold_is_bright.unwrap_or(true),
+        ligatures: ligatures.unwrap_or(false),
         fg: parse_hex(&theme.foreground, (0.9, 0.9, 0.9)),
         bg: parse_hex(&theme.background, (0.06, 0.06, 0.09)),
         cursor: parse_hex(&theme.cursor, (0.9, 0.9, 0.9)),
         selection: parse_hex(&theme.selection, (0.16, 0.20, 0.34)),
+        cursor_style: CursorStyle {
+            shape: parse_cursor_shape(cursor_style.as_deref()),
+            blinking: cursor_blink,
+        },
         ansi: {
             let mut a = [(0.0, 0.0, 0.0); 16];
             for (i, slot) in a.iter_mut().enumerate() {
                 *slot = parse_hex(
                     theme.ansi.get(i).map(String::as_str).unwrap_or(""),
-                    if i < 8 { (0.2, 0.2, 0.2) } else { (0.8, 0.8, 0.8) },
+                    if i < 8 {
+                        (0.2, 0.2, 0.2)
+                    } else {
+                        (0.8, 0.8, 0.8)
+                    },
                 );
             }
             a
         },
     };
-    
+
+    // Retire the cached glyphs only when what they were rasterized with
+    // changed (a new tab re-attaches with the same font and must keep them).
+    // Colors are part of the cache key already; surface size follows the cell.
+    {
+        static LAST_FP: Mutex<Option<(String, [u64; 8])>> = Mutex::new(None);
+        let fp = (
+            style.font_family.clone(),
+            [
+                style.font_px.to_bits(),
+                style.cell_w.to_bits(),
+                style.cell_h.to_bits(),
+                PAGE_DPR.lock().to_bits(),
+                {
+                    use gtk::glib::translate::IntoGlib;
+                    (style.weight.into_glib() as u64) << 32 | style.weight_bold.into_glib() as u64
+                },
+                style.ligatures as u64,
+                style.line_height.to_bits(),
+                style.letter_spacing.to_bits(),
+            ],
+        );
+        let mut last = LAST_FP.lock();
+        if last.as_ref() != Some(&fp) {
+            GLYPH_GEN.fetch_add(1, Ordering::Relaxed);
+            *last = Some(fp);
+        }
+    }
+
     // Replace any previous model for this pty (respawn / re-attach).
     let generation;
     let model = {
@@ -1064,6 +1420,9 @@ pub fn native_grid_attach(
             term: Mutex::new(Term::new(
                 TermConfig {
                     scrolling_history: history as usize,
+                    // User's shape; DECSCUSR from the app overrides it, and
+                    // a reset (CSI 0 q) returns to it.
+                    default_cursor_style: style.cursor_style,
                     ..TermConfig::default()
                 },
                 &GridSize {
@@ -1083,13 +1442,10 @@ pub fn native_grid_attach(
             stream: Mutex::new(StreamSync {
                 rx_pos: snap_end,
                 applied: snap_end,
-                // Seed the ring with the snapshot itself: an early dump can
-                // predate the attach point and still replay across it.
-                ring_base: snap_end - snapshot.len() as u64,
-                ring: snapshot.clone(),
                 lagged: false,
             }),
             history: Mutex::new(history as usize),
+            dirty: AtomicBool::new(false),
         });
         generation = 0u64;
         map.insert(id, model.clone());
@@ -1102,7 +1458,7 @@ pub fn native_grid_attach(
         parser.advance(&mut *term, &snapshot);
         term.reset_damage();
     }
-    if std::env::var_os("LUME_GRID_DEBUG").is_some() {
+    if debug_enabled() {
         let s = model.style.lock();
         eprintln!(
             "[grid-attach] id={id} snapshot={}B grid={cols}x{rows} rect=({x},{y} {width}x{height}) cell=({:.2},{:.2}) font_px={}",
@@ -1119,8 +1475,9 @@ pub fn native_grid_attach(
         let model_ui = model.clone();
         window
             .run_on_main_thread(move || {
-                if ensure_draw_hook(&window_ui, cursor_blink) {
-                    let _ = ensure_glib_bridge();
+                BLINK.store(cursor_blink, Ordering::Relaxed);
+                cursor_activity();
+                if ensure_draw_hook(&window_ui) {
                     let bg = model_ui.style.lock().bg;
                     if let Ok(gtk_window) = window_ui.gtk_window() {
                         apply_window_bg(&gtk_window, bg);
@@ -1201,6 +1558,8 @@ pub fn native_grid_update(
             // applied since xterm's serialize: replay them from the ring
             // (see StreamSync) to land byte-exactly on the model's stream
             // position. The live feed keeps appending afterwards.
+            // Read before taking `term`: draw_grid locks style THEN term.
+            let cursor_style = model.style.lock().cursor_style;
             let mut term = model.term.lock();
             let mut parser = model.parser.lock();
             let mut st = model.stream.lock();
@@ -1211,6 +1570,7 @@ pub fn native_grid_update(
             *term = Term::new(
                 TermConfig {
                     scrolling_history: *model.history.lock(),
+                    default_cursor_style: cursor_style,
                     ..TermConfig::default()
                 },
                 &GridSize {
@@ -1229,24 +1589,38 @@ pub fn native_grid_update(
             *model.selection.lock() = None;
             let j = dump_offset.unwrap_or(st.rx_pos);
             if st.lagged {
-                // Byte counts are unknowable after a broadcast lag: the dump
-                // re-anchors the whole accounting.
-                st.rx_pos = j;
-                st.applied = j;
-                st.ring_base = j;
-                st.ring.clear();
+                // The feed lost chunks: the dump re-anchors the model at
+                // xterm's position, then everything the PTY emitted since is
+                // replayed from its buffer — the lost chunks may include the
+                // very end of the output, which no later chunk would bring.
                 st.lagged = false;
-            } else if j <= st.rx_pos {
-                if j >= st.ring_base {
-                    let from = (j - st.ring_base) as usize;
-                    if from < st.ring.len() {
-                        let delta = st.ring[from..].to_vec();
+                match app.state::<Arc<PtyManager>>().replay_from(id, j) {
+                    Some((delta, end)) => {
                         parser.advance(&mut *term, &delta);
+                        st.rx_pos = end;
+                        st.applied = end;
                     }
-                } else if std::env::var_os("LUME_GRID_DEBUG").is_some() {
-                    // Dump older than the ring (>256 KiB since serialize):
-                    // accept the dump as-is; the next quiet dump heals.
-                    eprintln!("[grid-update] id={id} dump@{j} below ring base");
+                    None => {
+                        st.rx_pos = j;
+                        st.applied = j;
+                        let _ = app.emit("grid:resync", serde_json::json!({ "id": id }));
+                    }
+                }
+            } else if j <= st.rx_pos {
+                if let Some(delta) = app
+                    .state::<Arc<PtyManager>>()
+                    .replay_range(id, j, st.rx_pos)
+                {
+                    parser.advance(&mut *term, &delta);
+                } else {
+                    // Dump older than the replay buffer (xterm fell >256 KiB
+                    // behind during a flood): accept it as-is and ask the
+                    // frontend for a fresh dump once xterm has caught up —
+                    // otherwise the model stays wrong until the next resize.
+                    if debug_enabled() {
+                        eprintln!("[grid-update] id={id} dump@{j} below replay base");
+                    }
+                    let _ = app.emit("grid:resync", serde_json::json!({ "id": id }));
                 }
                 st.applied = st.rx_pos;
             } else {
@@ -1261,7 +1635,7 @@ pub fn native_grid_update(
             });
         }
         let rect_changed = old_rect != (x, y, width, height);
-        if std::env::var_os("LUME_GRID_DEBUG").is_some() {
+        if debug_enabled() {
             eprintln!(
                 "[grid-update] id={id} rect={old_rect:?}->({x},{y},{width},{height}) grid={cols}x{rows} dims_changed={dims_changed} dump={}B",
                 dump.as_ref().map_or(0, |d| d.len())
@@ -1333,9 +1707,13 @@ pub fn native_grid_set_offset(app: tauri::AppHandle, id: u64, offset: u32) -> Re
 
 /// Show/hide a pane's grid (tab switched / web overlay needs the spot).
 #[tauri::command]
-pub fn native_grid_set_visible(app: tauri::AppHandle, id: u64, visible: bool) -> Result<(), String> {
+pub fn native_grid_set_visible(
+    app: tauri::AppHandle,
+    id: u64,
+    visible: bool,
+) -> Result<(), String> {
     if let Some(model) = models().lock().get(&id).cloned() {
-        if std::env::var_os("LUME_GRID_DEBUG").is_some() {
+        if debug_enabled() {
             eprintln!("[grid-visible] id={id} visible={visible}");
         }
         *model.visible.lock() = visible;
@@ -1384,9 +1762,13 @@ pub fn native_grid_detach(app: tauri::AppHandle, id: u64) -> Result<(), String> 
 
 /// Update the viewport rows occupied by DOM block bars (left unpainted).
 #[tauri::command]
-pub fn native_grid_set_holes(app: tauri::AppHandle, id: u64, rows: Vec<usize>) -> Result<(), String> {
+pub fn native_grid_set_holes(
+    app: tauri::AppHandle,
+    id: u64,
+    rows: Vec<usize>,
+) -> Result<(), String> {
     if let Some(model) = models().lock().get(&id).cloned() {
-        if std::env::var_os("LUME_GRID_DEBUG").is_some() {
+        if debug_enabled() {
             eprintln!("[grid-holes] id={id} rows={rows:?}");
         }
         *model.holes.lock() = rows;
@@ -1404,7 +1786,11 @@ pub fn native_grid_set_holes(app: tauri::AppHandle, id: u64, rows: Vec<usize>) -
 
 /// Mirror web-side pane focus: only the focused pane draws its cursor.
 #[tauri::command]
-pub fn native_grid_set_focused(app: tauri::AppHandle, id: u64, focused: bool) -> Result<(), String> {
+pub fn native_grid_set_focused(
+    app: tauri::AppHandle,
+    id: u64,
+    focused: bool,
+) -> Result<(), String> {
     if let Some(model) = models().lock().get(&id).cloned() {
         *model.focused.lock() = focused;
         let window = app
@@ -1478,4 +1864,34 @@ pub fn native_grid_set_overlay_rects(
             });
         })
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disjoint_union;
+
+    fn area(v: &[(i32, i32, i32, i32)]) -> i32 {
+        v.iter().map(|r| r.2 * r.3).sum()
+    }
+
+    #[test]
+    fn disjoint_union_has_no_overlap() {
+        // Dialog (100x100) fully inside a panel (300x300), plus a disjoint one.
+        let rects = [(0, 0, 300, 300), (50, 50, 100, 100), (400, 0, 10, 10)];
+        let u = disjoint_union(&rects);
+        assert_eq!(area(&u), 300 * 300 + 100);
+        for (i, a) in u.iter().enumerate() {
+            for b in &u[i + 1..] {
+                let ox = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
+                let oy = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+                assert!(ox <= 0 || oy <= 0, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_union_partial_overlap() {
+        let u = disjoint_union(&[(0, 0, 10, 10), (5, 5, 10, 10)]);
+        assert_eq!(area(&u), 100 + 100 - 25);
+    }
 }

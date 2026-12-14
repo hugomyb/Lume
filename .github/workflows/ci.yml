@@ -46,6 +46,9 @@ jobs:
       - name: Type-check (tsc)
         run: npx tsc --noEmit
 
+      - name: Frontend tests (vitest)
+        run: npm test
+
       - name: Frontend build
         run: npx vite build
 

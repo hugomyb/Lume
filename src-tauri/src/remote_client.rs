@@ -35,6 +35,11 @@ const ERR_PAIRING: &str = "remoteClient.err.pairing";
 const ERR_REVOKED: &str = "remoteClient.err.revoked";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Connect + pairing/authentication, as a whole: a server that accepts the
+/// socket then goes silent must not hang the session forever.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest input frame sent at once (the server caps messages at 64 KiB).
+const MAX_INPUT_FRAME: usize = 32 * 1024;
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// No frame at all for this long (pongs included) = the link is dead.
 const DEAD_AFTER: Duration = Duration::from_secs(45);
@@ -117,6 +122,12 @@ fn denied_reason(v: &serde_json::Value) -> Option<&str> {
 
 /// Connect, pair if the target carries a pairing secret, then authenticate.
 async fn open_session(target: &Target, device_name: &str) -> Result<Session, String> {
+    tokio::time::timeout(SESSION_TIMEOUT, open_session_inner(target, device_name))
+        .await
+        .map_err(|_| format!("{ERR_CONNECT}: timeout"))?
+}
+
+async fn open_session_inner(target: &Target, device_name: &str) -> Result<Session, String> {
     let (mut ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(target.ws_url.as_str()))
         .await
         .map_err(|_| format!("{ERR_CONNECT}: timeout"))?
@@ -189,7 +200,9 @@ async fn open_session(target: &Target, device_name: &str) -> Result<Session, Str
     let reply = next_json(&mut ws).await.ok_or(ERR_PROTOCOL)?;
     if let Some(reason) = denied_reason(&reply) {
         if reason == "unknown" {
-            let _ = store::remove_peer(&server_id);
+            // Not removed here: an unauthenticated server could otherwise make
+            // us forget a legitimate peer. It stays listed; the user forgets
+            // it explicitly (remote_client_forget).
             return Err(ERR_REVOKED.into());
         }
         return Err(ERR_PROTOCOL.into());
@@ -461,7 +474,20 @@ async fn pump(
                         let _ = s.ws.close(None).await;
                         return Outcome::Closed;
                     }
-                    Some(RemoteCtl::Input(bytes)) => bytes,
+                    Some(RemoteCtl::Input(bytes)) => {
+                        let mut lost = false;
+                        for part in bytes.chunks(MAX_INPUT_FRAME) {
+                            let boxed = s.tx.seal(part);
+                            if s.ws.send(Message::Binary(boxed.into())).await.is_err() {
+                                lost = true;
+                                break;
+                            }
+                        }
+                        if lost {
+                            return Outcome::Lost;
+                        }
+                        continue;
+                    }
                     Some(RemoteCtl::Resize(r, c)) => {
                         *size = (r, c);
                         sealed_resize(r, c)
@@ -630,7 +656,10 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(err, ERR_REVOKED);
-            assert!(store::peers().is_empty(), "a revoked peer is forgotten");
+            assert!(
+                !store::peers().is_empty(),
+                "a denied peer stays listed until the user forgets it"
+            );
         });
         let _ = std::fs::remove_dir_all(&cfg);
     }

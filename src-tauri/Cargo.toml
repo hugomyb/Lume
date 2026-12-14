@@ -36,6 +36,7 @@ tauri-plugin-clipboard-manager = "2.3.2"
 tauri-plugin-notification = "2.3.3"
 notify-rust = "4"
 axum = { version = "0.8.9", features = ["ws"] }
+bytes = "1"
 tokio = { version = "1.52.3", features = ["sync", "net", "rt-multi-thread", "macros", "io-util", "time"] }
 futures-util = "0.3.32"
 getrandom = "0.3"
@@ -45,6 +46,7 @@ tauri-plugin-process = "2.3.1"
 tauri-plugin-dialog = "2.7.1"
 # Blocking HTTP client (rustls/ring → no OpenSSL, keeps the portable build) for
 # the API-key AI providers (OpenAI-compatible streaming).
+regex = "1"
 ureq = { version = "2", features = ["json"] }
 # Remote control end-to-end encryption (NaCl secretbox — the web client uses
 # tweetnacl, byte-compatible) and the Lume ↔ Lume client side.

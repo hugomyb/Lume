@@ -18,6 +18,8 @@ type Props = {
   onPasteReady: (paste: (text: string) => void) => void;
   onAltScreenReady: (isAltScreen: () => boolean) => void;
   onSearchReady: (openSearch: () => void) => void;
+  onQuickSelectReady: (start: () => void) => void;
+  onToast: (msg: string) => void;
   onCopyBlock: (markerId: number) => void;
   canCopyMarker: (markerId: number) => boolean;
   onFocusReady: (focus: () => void) => void;
@@ -181,6 +183,8 @@ export default function PortableTerminal(props: Props) {
         onPasteReady={props.onPasteReady}
         onAltScreenReady={props.onAltScreenReady}
         onSearchReady={props.onSearchReady}
+        onQuickSelectReady={props.onQuickSelectReady}
+        onToast={props.onToast}
         onCopyBlock={props.onCopyBlock}
         canCopyMarker={props.canCopyMarker}
         onFocusReady={props.onFocusReady}

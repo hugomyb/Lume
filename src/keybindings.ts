@@ -32,6 +32,7 @@ export type ActionId =
   | "togglePanel"
   | "search"
   | "termSearch"
+  | "quickSelect"
   | "paletteAI"
   | "history"
   | "workflows"
@@ -54,6 +55,7 @@ export const ACTIONS: ActionDef[] = [
   { id: "togglePanel", label: "keys.action.togglePanel", default: "Ctrl+b" },
   { id: "search", label: "keys.action.search", default: "Ctrl+f" },
   { id: "termSearch", label: "keys.action.termSearch", default: "Ctrl+Shift+f" },
+  { id: "quickSelect", label: "keys.action.quickSelect", default: "Ctrl+Shift+Space" },
   { id: "paletteAI", label: "keys.action.paletteAI", default: "Ctrl+Shift+p" },
   { id: "history", label: "keys.action.history", default: "Ctrl+Shift+h" },
   { id: "workflows", label: "keys.action.workflows", default: "Ctrl+Shift+r" },

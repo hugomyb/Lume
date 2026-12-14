@@ -136,31 +136,21 @@ fn unix_hint() -> ShellSetupHint {
     let shell_path = std::env::var("SHELL").unwrap_or_default();
     let shell_name = shell_path.rsplit('/').next().unwrap_or("").to_string();
 
-    let (script_name, content, rc_file, source_template): (
-        &str,
-        &str,
-        &str,
-        fn(&str) -> String,
-    ) = match shell_name.as_str() {
-        "bash" => (
-            "lume-shell-init.bash",
-            BASH_INIT,
-            "~/.bashrc",
-            |p| format!(r#"[[ -n "$LUME_TERM" ]] && source "{}""#, p),
-        ),
-        "fish" => (
-            "lume-shell-init.fish",
-            FISH_INIT,
-            "~/.config/fish/config.fish",
-            |p| format!(r#"test -n "$LUME_TERM"; and source "{}""#, p),
-        ),
-        _ => (
-            "lume-shell-init.zsh",
-            ZSH_INIT,
-            "~/.zshrc",
-            |p| format!(r#"[[ -n "$LUME_TERM" ]] && source "{}""#, p),
-        ),
-    };
+    let (script_name, content, rc_file, source_template): (&str, &str, &str, fn(&str) -> String) =
+        match shell_name.as_str() {
+            "bash" => ("lume-shell-init.bash", BASH_INIT, "~/.bashrc", |p| {
+                format!(r#"[[ -n "$LUME_TERM" ]] && source "{}""#, p)
+            }),
+            "fish" => (
+                "lume-shell-init.fish",
+                FISH_INIT,
+                "~/.config/fish/config.fish",
+                |p| format!(r#"test -n "$LUME_TERM"; and source "{}""#, p),
+            ),
+            _ => ("lume-shell-init.zsh", ZSH_INIT, "~/.zshrc", |p| {
+                format!(r#"[[ -n "$LUME_TERM" ]] && source "{}""#, p)
+            }),
+        };
 
     // Write (or refresh) the script to the per-user config dir.
     let dir = config_dir();

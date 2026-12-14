@@ -1,16 +1,4 @@
 import { createSignal } from "solid-js";
-import { es } from "./i18n/es";
-import { de } from "./i18n/de";
-import { it } from "./i18n/it";
-import { pt } from "./i18n/pt";
-import { nl } from "./i18n/nl";
-import { tr } from "./i18n/tr";
-import { ru } from "./i18n/ru";
-import { ar } from "./i18n/ar";
-import { hi } from "./i18n/hi";
-import { zh } from "./i18n/zh";
-import { ja } from "./i18n/ja";
-import { ko } from "./i18n/ko";
 
 /** Lightweight i18n: a reactive `t(key)` backed by per-language dictionaries.
  *  English is the source/default; missing keys fall back to English, then the
@@ -36,7 +24,7 @@ export const LANGUAGES: { code: string; label: string }[] = [
   { code: "ko", label: "한국어" },
 ];
 
-const en: Dict = {
+export const en: Dict = {
   // --- Settings: nav + general ---
   "settings.title": "Settings",
   "settings.close": "Close (Esc)",
@@ -66,6 +54,17 @@ const en: Dict = {
   "cursor.bar": "Bar",
   "cursor.underline": "Underline",
   "appearance.scrollback": "Scrollback (lines)",
+  "appearance.lineHeight": "Line height",
+  "appearance.letterSpacing": "Letter spacing (px)",
+  "appearance.fontWeight": "Font weight",
+  "appearance.fontWeightBold": "Bold font weight",
+  "weight.normal": "Normal",
+  "weight.medium": "Medium",
+  "weight.semibold": "Semibold",
+  "weight.bold": "Bold",
+  "appearance.boldIsBright": "Bold text uses bright colors",
+  "appearance.ligatures": "Ligatures",
+  "appearance.ligaturesNote": "Linux only for now.",
   "appearance.theme": "Theme",
   "appearance.customTheme": "Custom",
   "appearance.ansi": "ANSI colors (16)",
@@ -439,6 +438,9 @@ const en: Dict = {
   "keys.action.togglePanel": "Blocks sidebar",
   "keys.action.search": "Filter blocks",
   "keys.action.termSearch": "Search in terminal",
+  "keys.action.quickSelect": "Quick select (hints)",
+  "quickSelect.none": "Nothing to select here",
+  "quickSelect.copied": "Copied: {text}",
   "keys.action.paletteAI": "Command palette",
   "keys.action.workflows": "Workflows",
   "keys.action.ssh": "SSH",
@@ -494,6 +496,16 @@ const en: Dict = {
   "palette.groupRemote": "Remote",
   "palette.groupAi": "AI",
   "palette.aiGenerate": "Generate a command for “{q}”",
+  "ai.redactSecrets": "Mask secrets before sending",
+  "ai.redactNote": "Keys, tokens, passwords, private keys, <code>Authorization</code> headers and URL credentials are replaced with <code>[REDACTED]</code> in everything sent to the AI (output, context, chat, command generation).",
+  "ai.autoExplain": "Explain failures automatically",
+  "ai.autoExplainNote": "A failed command (not interrupted with Ctrl+C, under 10 minutes) is explained in the blocks panel, at most once every 30 seconds per pane. Uses your AI quota.",
+  "blocks.explainError": "Explain the error",
+  "blocks.insertFix": "Insert the fixed command",
+  "blocks.redactedOne": "1 secret masked before sending",
+  "blocks.redactedMany": "{n} secrets masked before sending",
+  "palette.explainLastError": "Explain the last error",
+  "palette.noFailure": "No failed command in this pane",
   "palette.aiAsk": "Generate a command…",
   "palette.closePane": "Close pane",
   "palette.toggleFileTree": "Toggle file tree",
@@ -636,9 +648,20 @@ const en: Dict = {
   "remote.tunnelOffHint": "Local network only. Enable the <strong>Internet tunnel</strong> to connect from anywhere (end-to-end encrypted).",
   "remote.enableTunnel": "Enable the Internet tunnel",
   "wsConfirm.hint": "<kbd>Enter</kbd> open and run · <kbd>⇧ Enter</kbd> without · <kbd>Esc</kbd> cancel",
+  "app.loadingConfig": "Loading configuration…",
+  "remote.lanAccess": "Local network access",
+  "remote.lanAccessNote": "Disabled: only the Internet tunnel can reach this Lume; the server no longer listens on the local network.",
+  "import.shellProgram": "Shell program",
+  "import.shellArgs": "Shell arguments",
+  "import.aiCommand": "Custom AI command",
+  "import.aiArgs": "Custom AI arguments",
+  "import.confirmTitle": "Import this configuration?",
+  "import.confirmBody": "This file changes commands that Lume will run on your machine. Only continue if you trust its source:",
+  "import.cancel": "Cancel",
+  "import.apply": "Import anyway",
 };
 
-const fr: Dict = {
+export const fr: Dict = {
   "settings.title": "Réglages",
   "settings.close": "Fermer (Esc)",
   "nav.appearance": "Apparence",
@@ -666,6 +689,17 @@ const fr: Dict = {
   "cursor.bar": "Barre",
   "cursor.underline": "Souligné",
   "appearance.scrollback": "Scrollback (lignes)",
+  "appearance.lineHeight": "Hauteur de ligne",
+  "appearance.letterSpacing": "Espacement des lettres (px)",
+  "appearance.fontWeight": "Graisse de la police",
+  "appearance.fontWeightBold": "Graisse du texte en gras",
+  "weight.normal": "Normale",
+  "weight.medium": "Medium",
+  "weight.semibold": "Semi-gras",
+  "weight.bold": "Gras",
+  "appearance.boldIsBright": "Le gras utilise les couleurs vives",
+  "appearance.ligatures": "Ligatures",
+  "appearance.ligaturesNote": "Linux uniquement pour l'instant.",
   "appearance.theme": "Thème",
   "appearance.customTheme": "Personnalisé",
   "appearance.ansi": "Couleurs ANSI (16)",
@@ -1023,6 +1057,9 @@ const fr: Dict = {
   "keys.action.togglePanel": "Sidebar blocs",
   "keys.action.search": "Filtrer les blocs",
   "keys.action.termSearch": "Rechercher dans le terminal",
+  "keys.action.quickSelect": "Sélection rapide (hints)",
+  "quickSelect.none": "Rien à sélectionner ici",
+  "quickSelect.copied": "Copié : {text}",
   "keys.action.paletteAI": "Palette de commandes",
   "keys.action.workflows": "Workflows",
   "keys.action.ssh": "SSH",
@@ -1078,6 +1115,16 @@ const fr: Dict = {
   "palette.groupRemote": "Distant",
   "palette.groupAi": "IA",
   "palette.aiGenerate": "Générer une commande pour « {q} »",
+  "ai.redactSecrets": "Masquer les secrets avant envoi",
+  "ai.redactNote": "Les clés, jetons, mots de passe, clés privées, en-têtes <code>Authorization</code> et identifiants d'URL sont remplacés par <code>[REDACTED]</code> dans tout ce qui part vers l'IA (sortie, contexte, chat, génération de commande).",
+  "ai.autoExplain": "Expliquer les échecs automatiquement",
+  "ai.autoExplainNote": "Une commande en échec (non interrompue par Ctrl+C, moins de 10 minutes) est expliquée dans le panneau des blocs, au plus une fois toutes les 30 secondes par pane. Consomme votre quota IA.",
+  "blocks.explainError": "Expliquer l'erreur",
+  "blocks.insertFix": "Insérer la commande corrigée",
+  "blocks.redactedOne": "1 secret masqué avant envoi",
+  "blocks.redactedMany": "{n} secrets masqués avant envoi",
+  "palette.explainLastError": "Expliquer la dernière erreur",
+  "palette.noFailure": "Aucune commande en échec dans ce pane",
   "palette.aiAsk": "Générer une commande…",
   "palette.closePane": "Fermer le pane",
   "palette.toggleFileTree": "Afficher/masquer l'arborescence",
@@ -1220,29 +1267,56 @@ const fr: Dict = {
   "remote.tunnelOffHint": "Réseau local uniquement. Active le <strong>tunnel Internet</strong> pour te connecter de n'importe où (chiffré de bout en bout).",
   "remote.enableTunnel": "Activer le tunnel Internet",
   "wsConfirm.hint": "<kbd>Entrée</kbd> ouvrir et lancer · <kbd>⇧ Entrée</kbd> sans · <kbd>Échap</kbd> annuler",
+  "app.loadingConfig": "Chargement de la configuration…",
+  "remote.lanAccess": "Accès par le réseau local",
+  "remote.lanAccessNote": "Désactivé : seul le tunnel Internet peut joindre ce Lume ; le serveur n'écoute plus sur le réseau local.",
+  "import.shellProgram": "Programme du shell",
+  "import.shellArgs": "Arguments du shell",
+  "import.aiCommand": "Commande IA personnalisée",
+  "import.aiArgs": "Arguments IA personnalisés",
+  "import.confirmTitle": "Importer cette configuration ?",
+  "import.confirmBody": "Ce fichier modifie des commandes que Lume exécutera sur ta machine. Continue uniquement si tu fais confiance à sa source :",
+  "import.cancel": "Annuler",
+  "import.apply": "Importer quand même",
 };
 
-const dicts: Record<string, Dict> = {
-  en,
-  fr,
-  es,
-  de,
-  it,
-  pt,
-  nl,
-  tr,
-  ru,
-  ar,
-  hi,
-  zh,
-  ja,
-  ko,
+// English (fallback) and French are bundled; the 12 other dictionaries are
+// separate chunks, fetched the first time their language is selected.
+const dicts: Record<string, Dict> = { en, fr };
+
+const loaders: Record<string, () => Promise<Dict>> = {
+  es: () => import("./i18n/es").then((m) => m.es),
+  de: () => import("./i18n/de").then((m) => m.de),
+  it: () => import("./i18n/it").then((m) => m.it),
+  pt: () => import("./i18n/pt").then((m) => m.pt),
+  nl: () => import("./i18n/nl").then((m) => m.nl),
+  tr: () => import("./i18n/tr").then((m) => m.tr),
+  ru: () => import("./i18n/ru").then((m) => m.ru),
+  ar: () => import("./i18n/ar").then((m) => m.ar),
+  hi: () => import("./i18n/hi").then((m) => m.hi),
+  zh: () => import("./i18n/zh").then((m) => m.zh),
+  ja: () => import("./i18n/ja").then((m) => m.ja),
+  ko: () => import("./i18n/ko").then((m) => m.ko),
 };
 
 const [locale, setLocaleSignal] = createSignal("en");
 export { locale };
 
-export function setLocale(code: string): void {
+let localeSeq = 0;
+
+/** Switch language. Resolves once the dictionary is loaded and applied; until
+ *  then the previous language stays on screen (t() is reactive on locale()). */
+export async function setLocale(code: string): Promise<void> {
+  const seq = ++localeSeq;
+  if (!dicts[code] && loaders[code]) {
+    try {
+      dicts[code] = await loaders[code]();
+    } catch (e) {
+      console.error("load locale", code, e);
+    }
+  }
+  // A newer setLocale call supersedes this one (fast language switching).
+  if (seq !== localeSeq) return;
   setLocaleSignal(dicts[code] ? code : "en");
 }
 

@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::config::Config;
 use crate::pty::{pty_cwd, PtyManager};
 use crate::remote_proto as proto;
 use crate::remote_store as store;
@@ -39,7 +40,14 @@ use crate::remote_store as store;
 /// How long a pairing QR code stays valid.
 const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 /// A client must finish the handshake within this delay.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections still in the (unauthenticated) handshake, all clients together:
+/// beyond this, new sockets are dropped right away.
+const MAX_PENDING_HANDSHAKES: usize = 16;
+/// WebSocket message / frame cap. Every legitimate frame is tiny (a sealed
+/// keystroke chunk, a resize, a pairing request); this bounds what an
+/// unauthenticated peer can make us buffer.
+const MAX_WS_MESSAGE: usize = 64 * 1024;
 
 /// One controllable terminal exposed to remote clients (a pane).
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,6 +98,8 @@ struct RemoteInner {
     /// Public https base URL once the tunnel is up; None until then.
     public_base: Arc<Mutex<Option<String>>>,
     tunnel_requested: bool,
+    /// Listening on all interfaces (true) or loopback only.
+    lan_access: bool,
 }
 
 impl RemoteState {
@@ -106,6 +116,7 @@ impl RemoteState {
                 tunnel_child: None,
                 public_base: Arc::new(Mutex::new(None)),
                 tunnel_requested: false,
+                lan_access: true,
             }),
             default_target,
             clients: Arc::new(AtomicUsize::new(0)),
@@ -144,6 +155,10 @@ struct AppState {
     server_name: String,
     /// To signal the desktop frontend (e.g. "create a new tab" from the phone).
     emit: EmitFn,
+    /// Live connections that haven't authenticated yet.
+    pending: Arc<AtomicUsize>,
+    /// Appearance for the served page (cursor, theme).
+    config: Arc<Mutex<Config>>,
 }
 
 /// Increments the live-client count for the lifetime of a connection.
@@ -177,6 +192,9 @@ pub struct RemoteInfo {
     pub running: bool,
     pub port: u16,
     pub ip: String,
+    /// Whether the server listens on the LAN (`remote.lanAccess`). When false
+    /// `url` and `pair_url` are empty / None: only the tunnel is reachable.
+    pub lan_access: bool,
     /// LAN URL (same network), without pairing secret.
     pub url: String,
     /// LAN URL carrying the current pairing secret (for the QR code), while a
@@ -215,9 +233,13 @@ fn pairing_fragment(remote: &RemoteState) -> Option<(String, u64)> {
     }
 }
 
-fn info(remote: &RemoteState, inner: &RemoteInner) -> RemoteInfo {
-    let ip = local_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-    let url = if inner.running {
+fn info(remote: &RemoteState, inner: &RemoteInner, tunnel_available: bool) -> RemoteInfo {
+    let ip = if inner.lan_access {
+        local_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+    } else {
+        "127.0.0.1".to_string()
+    };
+    let url = if inner.running && inner.lan_access {
         format!("http://{}:{}/", ip, inner.port)
     } else {
         String::new()
@@ -251,7 +273,11 @@ fn info(remote: &RemoteState, inner: &RemoteInner) -> RemoteInfo {
         running: inner.running,
         port: inner.port,
         ip,
-        pair_url: frag.as_ref().map(|(f, _)| format!("{url}{f}")),
+        lan_access: inner.lan_access,
+        pair_url: frag
+            .as_ref()
+            .filter(|_| !url.is_empty())
+            .map(|(f, _)| format!("{url}{f}")),
         public_pair_url: match (&public_url, &frag) {
             (Some(u), Some((f, _))) => Some(format!("{u}{f}")),
             _ => None,
@@ -260,7 +286,7 @@ fn info(remote: &RemoteState, inner: &RemoteInner) -> RemoteInfo {
         url,
         public_url,
         tunnel_requested: inner.tunnel_requested,
-        tunnel_available: cloudflared_available(),
+        tunnel_available,
         clients: remote.clients.load(Ordering::Relaxed),
         devices,
         server_name: store::host_name(),
@@ -316,6 +342,29 @@ fn cloudflared_bin() -> String {
         }
     }
     name.to_string()
+}
+
+/// Last probe of `cloudflared --version` and when it ran.
+static CF_PROBE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+const CF_PROBE_TTL: Duration = Duration::from_secs(30);
+
+/// Cached [`cloudflared_available`]: the UI polls the status every 2 s, which
+/// must not spawn a process each time. Blocking on a cache miss — call it
+/// from `spawn_blocking`, and never with a lock held.
+fn cloudflared_available_cached() -> bool {
+    if let Some((at, v)) = *CF_PROBE.lock() {
+        if at.elapsed() < CF_PROBE_TTL {
+            return v;
+        }
+    }
+    let v = cloudflared_available();
+    *CF_PROBE.lock() = Some((Instant::now(), v));
+    v
+}
+
+/// Last known availability, never probing (for the commands that can't block).
+fn cloudflared_last_known() -> bool {
+    CF_PROBE.lock().map(|(_, v)| v).unwrap_or(false)
 }
 
 /// Is `cloudflared` available (on PATH or a known location)?
@@ -429,9 +478,13 @@ fn start_tunnel(port: u16, public_base: Arc<Mutex<Option<String>>>) -> Option<st
 }
 
 #[tauri::command]
-pub fn remote_status(remote: State<'_, Arc<RemoteState>>) -> RemoteInfo {
+pub async fn remote_status(remote: State<'_, Arc<RemoteState>>) -> Result<RemoteInfo, String> {
+    // The probe spawns a process: off the main thread and before taking the lock.
+    let available = tauri::async_runtime::spawn_blocking(cloudflared_available_cached)
+        .await
+        .map_err(|e| e.to_string())?;
     let inner = remote.inner.lock();
-    info(&remote, &inner)
+    Ok(info(&remote, &inner, available))
 }
 
 /// Open a fresh pairing code (QR) — e.g. to add another device. Replaces any
@@ -443,7 +496,7 @@ pub fn remote_new_pairing(remote: State<'_, Arc<RemoteState>>) -> RemoteInfo {
         expires: Instant::now() + PAIRING_TTL,
     });
     let inner = remote.inner.lock();
-    info(&remote, &inner)
+    info(&remote, &inner, cloudflared_last_known())
 }
 
 /// Forget a paired device and cut its live connections.
@@ -459,7 +512,7 @@ pub fn remote_revoke_device(
         }
     }
     let inner = remote.inner.lock();
-    Ok(info(&remote, &inner))
+    Ok(info(&remote, &inner, cloudflared_last_known()))
 }
 
 /// Point remote clients at a pty. With `conn`, only that connection (the one
@@ -527,7 +580,7 @@ pub fn remote_stop(remote: State<'_, Arc<RemoteState>>) -> RemoteInfo {
     *remote.pairing.lock() = None;
     inner.running = false;
     inner.tunnel_requested = false;
-    info(&remote, &inner)
+    info(&remote, &inner, cloudflared_last_known())
 }
 
 #[tauri::command]
@@ -535,12 +588,14 @@ pub fn remote_start(
     app: AppHandle,
     remote: State<'_, Arc<RemoteState>>,
     pty: State<'_, Arc<PtyManager>>,
+    config: State<'_, Arc<Mutex<Config>>>,
     port: u16,
     tunnel: bool,
 ) -> Result<RemoteInfo, String> {
+    let lan_access = config.lock().remote.lan_access;
     let mut inner = remote.inner.lock();
     if inner.running {
-        return Ok(info(&remote, &inner));
+        return Ok(info(&remote, &inner, cloudflared_last_known()));
     }
     // NOTE: the client counter is NOT reset here — clients from a previous
     // session decrement it on disconnect, and zeroing it would underflow.
@@ -548,8 +603,11 @@ pub fn remote_start(
     // If the preferred port is taken (e.g. a leftover Lume instance still owns
     // it), fall back to any free port instead of failing — the actual port is
     // reported back and used to build the share URL.
-    let std_listener = StdTcpListener::bind(("0.0.0.0", port))
-        .or_else(|_| StdTcpListener::bind(("0.0.0.0", 0)))
+    // Loopback only when LAN access is off: the cloudflared tunnel dials
+    // 127.0.0.1 and keeps working.
+    let bind_host = if lan_access { "0.0.0.0" } else { "127.0.0.1" };
+    let std_listener = StdTcpListener::bind((bind_host, port))
+        .or_else(|_| StdTcpListener::bind((bind_host, 0)))
         .map_err(|e| format!("bind: {e}"))?;
     let actual_port = std_listener.local_addr().map_err(|e| e.to_string())?.port();
 
@@ -572,6 +630,8 @@ pub fn remote_start(
         server_id: store::server_id(),
         server_name: store::host_name(),
         emit,
+        pending: Arc::new(AtomicUsize::new(0)),
+        config: config.inner().clone(),
     };
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     serve(std_listener, state, shutdown_rx)?;
@@ -581,6 +641,7 @@ pub fn remote_start(
     inner.shutdown = Some(shutdown_tx);
     inner.kill = Some(kill_tx);
     inner.tunnel_requested = tunnel;
+    inner.lan_access = lan_access;
     *inner.public_base.lock() = None;
     inner.tunnel_child = None;
     // A share always opens with a fresh QR code.
@@ -592,7 +653,7 @@ pub fn remote_start(
         let public_base = inner.public_base.clone();
         inner.tunnel_child = start_tunnel(actual_port, public_base);
     }
-    Ok(info(&remote, &inner))
+    Ok(info(&remote, &inner, cloudflared_last_known()))
 }
 
 fn serve(
@@ -625,12 +686,56 @@ fn serve(
     Ok(())
 }
 
-async fn index() -> Response {
-    Html(INDEX_HTML).into_response()
+async fn index(AxState(st): AxState<AppState>) -> Response {
+    Html(render_index(&st.config.lock().appearance)).into_response()
+}
+
+/// The page with this Lume's cursor + theme injected into its xterm options.
+fn render_index(a: &crate::config::AppearanceConfig) -> String {
+    let t = &a.theme;
+    let style = match a.cursor_style.as_str() {
+        s @ ("block" | "bar" | "underline") => s,
+        _ => "block",
+    };
+    let opts = serde_json::json!({
+        "cursorBlink": a.cursor_blink,
+        "cursorStyle": style,
+        "theme": {
+            "background": t.background, "foreground": t.foreground,
+            "cursor": t.cursor, "selectionBackground": t.selection,
+            "black": t.black, "red": t.red, "green": t.green, "yellow": t.yellow,
+            "blue": t.blue, "magenta": t.magenta, "cyan": t.cyan, "white": t.white,
+            "brightBlack": t.bright_black, "brightRed": t.bright_red,
+            "brightGreen": t.bright_green, "brightYellow": t.bright_yellow,
+            "brightBlue": t.bright_blue, "brightMagenta": t.bright_magenta,
+            "brightCyan": t.bright_cyan, "brightWhite": t.bright_white,
+        },
+    });
+    // Embedded in a <script>: keep a stray "</script>" in a value inert.
+    let json = opts.to_string().replace('<', "\\u003c");
+    INDEX_HTML.replace("__LUME_TERM_OPTS__", &json)
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, AxState(st): AxState<AppState>) -> Response {
-    ws.on_upgrade(move |socket| bridge(socket, st))
+    ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
+        .on_upgrade(move |socket| bridge(socket, st))
+}
+
+/// Counts a connection as "unauthenticated" until dropped.
+struct PendingGuard(Arc<AtomicUsize>);
+impl PendingGuard {
+    fn try_new(c: &Arc<AtomicUsize>) -> Option<Self> {
+        let prev = c.fetch_add(1, Ordering::AcqRel);
+        let g = PendingGuard(c.clone());
+        // Dropping `g` on refusal gives the slot back.
+        (prev < MAX_PENDING_HANDSHAKES).then_some(g)
+    }
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 type WsSink = futures_util::stream::SplitSink<WebSocket, Message>;
@@ -761,10 +866,14 @@ async fn handshake(
 async fn bridge(socket: WebSocket, st: AppState) {
     let mut kill_all = st.kill_tx.subscribe();
     let (mut sender, mut receiver) = socket.split();
+    let Some(pending) = PendingGuard::try_new(&st.pending) else {
+        return;
+    };
     let hs = tokio::select! {
         r = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut sender, &mut receiver, &st)) => r.ok().flatten(),
         _ = kill_all.recv() => None,
     };
+    drop(pending);
     let Some((device_id, tx, rx)) = hs else {
         return;
     };
@@ -788,6 +897,7 @@ async fn bridge(socket: WebSocket, st: AppState) {
     // produced by the input task and forwarded by the output task — the only
     // writer of the socket, which keeps the send-counter nonces in order.
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<String>(16);
+    let writer_tx = spawn_pty_writer(st.pty.clone());
     let mut out = tokio::spawn(output_task(sender, st.clone(), target.clone(), tx, ctrl_rx));
     let mut inp = tokio::spawn(input_task(
         receiver,
@@ -796,6 +906,7 @@ async fn bridge(socket: WebSocket, st: AppState) {
         target,
         rx,
         ctrl_tx,
+        writer_tx,
     ));
     // When either direction ends (client disconnects, pty closed) — or the
     // share is stopped / the device revoked — stop both.
@@ -847,6 +958,7 @@ async fn output_task(
         }
         match current.and_then(|id| st.pty.attach(id)) {
             Some((snapshot, _offset, mut rx)) => {
+                let target_id = current.unwrap_or_default();
                 // Replay the current screen + recent scrollback so a (re)connecting
                 // client doesn't see a blank terminal.
                 if !snapshot.is_empty() && !send_sealed(&mut sender, &mut tx, b'B', &snapshot).await
@@ -856,12 +968,28 @@ async fn output_task(
                 loop {
                     tokio::select! {
                         msg = rx.recv() => match msg {
-                            Ok(bytes) => {
-                                if !send_sealed(&mut sender, &mut tx, b'B', &bytes).await {
+                            Ok(chunk) => {
+                                if !send_sealed(&mut sender, &mut tx, b'B', &chunk.data).await {
                                     return;
                                 }
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                // This client fell behind and bytes were dropped:
+                                // its screen no longer matches. Reset it and replay
+                                // a fresh snapshot, like the initial attach.
+                                match st.pty.attach(target_id) {
+                                    Some((snap, _, new_rx)) => {
+                                        rx = new_rx;
+                                        if !send_sealed(&mut sender, &mut tx, b'B', b"\x1bc").await
+                                            || (!snap.is_empty()
+                                                && !send_sealed(&mut sender, &mut tx, b'B', &snap).await)
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
                             Err(broadcast::error::RecvError::Closed) => break,
                         },
                         ctl = ctrl_rx.recv() => {
@@ -991,7 +1119,17 @@ fn download_verified(asset: &str, dest: &str) -> Result<(), String> {
 /// right asset for the current OS + architecture; the download is pinned to
 /// CLOUDFLARED_VERSION and checksum-verified before being made executable.
 #[tauri::command]
-pub fn remote_install_cloudflared() -> Result<(), String> {
+pub async fn remote_install_cloudflared() -> Result<(), String> {
+    // Download + checksum + chmod + probe: all blocking work.
+    let r = tauri::async_runtime::spawn_blocking(install_cloudflared)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Whatever happened, the next status must re-probe.
+    *CF_PROBE.lock() = None;
+    r
+}
+
+fn install_cloudflared() -> Result<(), String> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -1080,18 +1218,46 @@ fn download(url: &str, dest: &str) -> bool {
 /// Handle one client→server message. A 2-byte sentinel (NUL, SOH) — which
 /// typed input can't produce as a chunk — marks a resize control "<cols>x<rows>";
 /// everything else is raw terminal input. Works for both Text and Binary frames.
-fn handle_input(st: &AppState, id: u64, data: &[u8]) {
+fn handle_input(writer: &mpsc::UnboundedSender<PtyOp>, id: u64, data: &[u8]) {
     if let Some(rest) = data.strip_prefix(&[0x00u8, 0x01u8]) {
         if let Ok(s) = std::str::from_utf8(rest) {
             if let Some((c, r)) = s.split_once('x') {
                 if let (Ok(cols), Ok(rows)) = (c.parse::<u16>(), r.parse::<u16>()) {
-                    st.pty.resize_pty(id, rows, cols);
+                    let _ = writer.send(PtyOp::Resize(id, rows, cols));
                     return;
                 }
             }
         }
     }
-    st.pty.write_bytes(id, data);
+    let _ = writer.send(PtyOp::Write(id, data.to_vec()));
+}
+
+/// A pty operation queued by a connection's input task.
+enum PtyOp {
+    Write(u64, Vec<u8>),
+    Resize(u64, u16, u16),
+}
+
+/// Ordered, off-runtime pty writes for one connection. `write_bytes` blocks
+/// when the foreground process stops reading its stdin; doing that on the
+/// async runtime would stall a worker thread, so each op runs on the blocking
+/// pool — one at a time, to keep keystrokes in order. The task ends when the
+/// connection's input task (the sender) is dropped.
+fn spawn_pty_writer(pty: Arc<PtyManager>) -> mpsc::UnboundedSender<PtyOp> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<PtyOp>();
+    tokio::spawn(async move {
+        while let Some(op) = rx.recv().await {
+            let pty = pty.clone();
+            let _ = tokio::task::spawn_blocking(move || match op {
+                PtyOp::Write(id, bytes) => {
+                    pty.write_bytes(id, &bytes);
+                }
+                PtyOp::Resize(id, rows, cols) => pty.resize_pty(id, rows, cols),
+            })
+            .await;
+        }
+    });
+    tx
 }
 
 /// websocket → pty input (resize + completion control messages + raw input).
@@ -1102,6 +1268,7 @@ async fn input_task(
     target: watch::Sender<Option<u64>>,
     mut rx: proto::Half,
     ctrl_tx: mpsc::Sender<String>,
+    writer_tx: mpsc::UnboundedSender<PtyOp>,
 ) {
     while let Some(Ok(msg)) = receiver.next().await {
         let boxed = match msg {
@@ -1146,7 +1313,7 @@ async fn input_task(
             });
             continue;
         }
-        handle_input(&st, id, &bytes);
+        handle_input(&writer_tx, id, &bytes);
     }
 }
 
@@ -1304,7 +1471,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   var lastActive=null;
   var closedByUser=false;
   var small = Math.min(window.innerWidth, window.innerHeight) < 480;
-  var term = new Terminal({ cursorBlink:true, fontSize: small?12:14, fontFamily:'ui-monospace,monospace', scrollback:2000, theme:{background:'#0e1014',foreground:'#e6e6e6'} });
+  var term = new Terminal(Object.assign({ fontSize: small?12:14, fontFamily:'ui-monospace,monospace', scrollback:2000 }, __LUME_TERM_OPTS__));
   var fit = new FitAddon.FitAddon();
   term.loadAddon(fit); term.open(termEl);
   var proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -1540,6 +1707,8 @@ impl TestServer {
             server_id: store::server_id(),
             server_name: "test-host".into(),
             emit: Arc::new(move |e: &str, v: serde_json::Value| ev.lock().push((e.to_string(), v))),
+            pending: Arc::new(AtomicUsize::new(0)),
+            config: Arc::new(Mutex::new(Config::default())),
         };
         let (shutdown, rx) = oneshot::channel();
         serve(std_listener, state, rx).unwrap();

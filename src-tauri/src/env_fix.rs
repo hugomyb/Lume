@@ -206,7 +206,9 @@ fn drivers_all_blank(drivers: &[String]) -> bool {
 pub fn drop_foreign_appimage_gtk_paths() {
     let own_root = std::env::var("APPDIR").unwrap_or_default();
     for var in ["GTK_PATH", "GTK_IM_MODULE_FILE"] {
-        let Ok(val) = std::env::var(var) else { continue };
+        let Ok(val) = std::env::var(var) else {
+            continue;
+        };
         if !val.contains("/.mount_") {
             continue;
         }
@@ -308,6 +310,68 @@ fn resolve_user_path() -> String {
     }
 }
 
+/// Run a command capturing stdout, killing it (returning None) after `secs`.
+///
+/// On unix the command gets its own process group and the whole group is
+/// killed at the timeout: a grandchild (say a daemon started by a shell rc)
+/// would otherwise keep the stdout pipe open and block the reader forever.
+/// The reader is never joined unconditionally for the same reason.
+pub fn capture_with_timeout(mut cmd: Command, secs: u64) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let buf = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let buf = buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.lock().extend_from_slice(&chunk[..n]);
+            }
+            let _ = done_tx.send(());
+        });
+    }
+    let start = Instant::now();
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if start.elapsed() > Duration::from_secs(secs) {
+                    #[cfg(unix)]
+                    // SAFETY: plain syscall on the pid of the group leader we spawned.
+                    unsafe {
+                        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => break true,
+        }
+    };
+    if timed_out {
+        return None;
+    }
+    // The shell is gone; give the reader a moment to drain the pipe, but don't
+    // wait on a background process that inherited it.
+    let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    let bytes = buf.lock().clone();
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,40 +410,5 @@ mod tests {
         assert!(!drivers_all_blank(&d(&["vmwgfx", "nvidia-drm"])));
         // Unknown/unreadable → no opinion, leave the default alone.
         assert!(!drivers_all_blank(&[]));
-    }
-}
-
-/// Run a command capturing stdout, killing it (returning None) after `secs`.
-pub fn capture_with_timeout(mut cmd: Command, secs: u64) -> Option<String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let start = Instant::now();
-    let timed_out = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break false,
-            Ok(None) => {
-                if start.elapsed() > Duration::from_secs(secs) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break true;
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            Err(_) => break true,
-        }
-    };
-    let s = reader.join().ok()?;
-    if timed_out {
-        None
-    } else {
-        Some(s)
     }
 }

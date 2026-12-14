@@ -25,7 +25,7 @@ import { stripAnsi } from "./blocks";
 import type { AiState } from "./ai";
 import { getShellSetupHint, installShellIntegration } from "./shellSetup";
 import { copyText } from "./clipboard";
-import MarkdownRender from "./markdown";
+import MarkdownRender, { lastShellCommand } from "./markdown";
 import { t, tHtml } from "./i18n";
 
 function BlockAiPanel(props: {
@@ -33,8 +33,16 @@ function BlockAiPanel(props: {
   provider: string;
   onDismiss: () => void;
   onFollowUp: (q: string) => void;
+  onInsertFix: (command: string) => void;
 }) {
   const [draft, setDraft] = createSignal("");
+  // Failure mode: the corrected command of the latest answer, once complete.
+  const fixCommand = () => {
+    const a = ai();
+    if (!a.failure || a.status !== "done") return null;
+    const last = a.history[a.history.length - 1];
+    return last?.role === "assistant" ? lastShellCommand(last.content) : null;
+  };
 
   const ai = () => props.ai();
   const canAsk = () => ai().status !== "streaming";
@@ -97,6 +105,24 @@ function BlockAiPanel(props: {
               <MarkdownRender text={ai().response} streaming={true} />
             </div>
           </Show>
+          <Show when={fixCommand()}>
+            {(cmd) => (
+              <button
+                class="block-ai-insert-fix"
+                title={cmd()}
+                onClick={() => props.onInsertFix(cmd())}
+              >
+                <IconArrowRight size={12} /> {t("blocks.insertFix")}
+              </button>
+            )}
+          </Show>
+          <Show when={(ai().redacted ?? 0) > 0}>
+            <div class="block-ai-redacted">
+              {ai().redacted === 1
+                ? t("blocks.redactedOne")
+                : t("blocks.redactedMany", { n: ai().redacted ?? 0 })}
+            </div>
+          </Show>
         </div>
         <div class="block-ai-followup">
           <input
@@ -149,6 +175,10 @@ type Props = {
   /** Display name of the active AI provider (Claude / Codex / AI). */
   aiProvider: () => string;
   onExplain: (blockId: number) => void;
+  /** "Explain the error" on a failed block (dedicated failure prompt). */
+  onExplainFailure: (blockId: number) => void;
+  /** Write a corrected command at the prompt (no Enter). */
+  onInsertFix: (command: string) => void;
   /** Which extra context "explain" sends (shown as toggles, opt-in). */
   aiContext: () => { env: boolean; prev: boolean };
   onAiContextChange: (ctx: { env: boolean; prev: boolean }) => void;
@@ -310,10 +340,16 @@ function EmptyState(props: { active: () => boolean }) {
   );
 }
 
+/** True while the panel's help popover is open. Tabs' window-level keydown
+ *  handler runs before any document listener, so it checks this and leaves
+ *  Escape alone: the popover's own listener then closes it first. */
+const [helpOpen, setOpen] = createSignal(false);
+export const isHelpPopoverOpen = helpOpen;
+
 function HelpPopover() {
-  const [open, setOpen] = createSignal(false);
-  // Escape must close the popover (capture phase, before the app-level
-  // handlers grab the key for the terminal/panel).
+  const open = helpOpen;
+  // Escape must close the popover (document capture; Tabs defers Escape to
+  // us while it is open, see isHelpPopoverOpen).
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
       e.stopPropagation();
@@ -324,7 +360,10 @@ function HelpPopover() {
     if (open()) document.addEventListener("keydown", onKey, true);
     else document.removeEventListener("keydown", onKey, true);
   });
-  onCleanup(() => document.removeEventListener("keydown", onKey, true));
+  onCleanup(() => {
+    document.removeEventListener("keydown", onKey, true);
+    setOpen(false);
+  });
   return (
     <div class="help-popover-container">
       <button
@@ -656,6 +695,14 @@ export default function BlocksPanel(props: Props) {
                     {(d) => <span class="block-duration">{d()}</span>}
                   </Show>
                 </div>
+                <Show when={isErrorSuggestion(b) && !!b.command}>
+                  <button
+                    class="block-explain-error"
+                    onClick={() => props.onExplainFailure(b.id)}
+                  >
+                    <IconSparkles size={12} /> {t("blocks.explainError")}
+                  </button>
+                </Show>
                 <Show when={b.ai}>
                   {(ai) => (
                     <BlockAiPanel
@@ -663,6 +710,7 @@ export default function BlocksPanel(props: Props) {
                       provider={props.aiProvider()}
                       onDismiss={() => props.onDismissAi(b.id)}
                       onFollowUp={(q) => props.onFollowUp(b.id, q)}
+                      onInsertFix={props.onInsertFix}
                     />
                   )}
                 </Show>

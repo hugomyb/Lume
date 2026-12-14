@@ -27,8 +27,8 @@ __lume_send_aliases() {
     # Flatten any newline in the value so it can't split our row format.
     payload+="${k}"$'\t'"${aliases[$k]//$'\n'/ }"$'\n'
   done
-  [[ -n "$payload" ]] && \
-    printf '\e]7733;%s\a' "$(printf '%s' "$payload" | base64 | tr -d '\n')"
+  [[ -n "$payload" && -n "$LUME_OSC_TOKEN" ]] && \
+    printf '\e]7733;%s;%s\a' "$LUME_OSC_TOKEN" "$(printf '%s' "$payload" | base64 | tr -d '\n')"
 }
 
 __lume_precmd() {

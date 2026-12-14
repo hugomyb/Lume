@@ -65,6 +65,11 @@ pub struct AiConfig {
     pub api_base_url: String,
     pub api_api_key: String,
     pub api_model: String,
+    /// Mask secrets (keys, tokens, passwords…) in every text sent to a
+    /// provider.
+    pub redact_secrets: bool,
+    /// Explain a failed command automatically (frontend-driven, off by default).
+    pub auto_explain_failures: bool,
 }
 
 impl Default for AiConfig {
@@ -85,6 +90,8 @@ impl Default for AiConfig {
             api_base_url: String::new(),
             api_api_key: String::new(),
             api_model: String::new(),
+            redact_secrets: true,
+            auto_explain_failures: false,
         }
     }
 }
@@ -134,6 +141,9 @@ pub struct RemoteSettings {
     /// Open the cloudflared Internet tunnel automatically when installed.
     /// Off = LAN only, unless the tunnel is enabled from the remote panel.
     pub auto_tunnel: bool,
+    /// Listen on every interface (LAN access). Off = loopback only; the
+    /// cloudflared tunnel still works since it connects locally.
+    pub lan_access: bool,
 }
 
 impl Default for RemoteSettings {
@@ -141,6 +151,7 @@ impl Default for RemoteSettings {
         Self {
             port: 4530,
             auto_tunnel: true,
+            lan_access: true,
         }
     }
 }
@@ -242,19 +253,35 @@ pub struct AppearanceConfig {
     /// "block" | "bar" | "underline"
     pub cursor_style: String,
     pub scrollback: u32,
+    /// Row height as a multiple of the font height (1.0 to 2.0).
+    pub line_height: f64,
+    /// Extra horizontal space per cell, in px (-2 to 10).
+    pub letter_spacing: f64,
+    /// "normal" | "500" | "600" | "bold"
+    pub font_weight: String,
+    pub font_weight_bold: String,
+    /// Bold text in ANSI colors 0-7 is drawn with the bright 8-15 variants.
+    pub bold_is_bright: bool,
+    /// Programming ligatures (native Linux renderer only for now).
+    pub ligatures: bool,
     pub theme: ThemeConfig,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            font_family:
-                r#"Menlo, "DejaVu Sans Mono", "Liberation Mono", Consolas, monospace"#
-                    .to_string(),
+            font_family: r#"Menlo, "DejaVu Sans Mono", "Liberation Mono", Consolas, monospace"#
+                .to_string(),
             font_size: 14,
             cursor_blink: true,
             cursor_style: "block".to_string(),
             scrollback: 5000,
+            line_height: 1.0,
+            letter_spacing: 0.0,
+            font_weight: "normal".to_string(),
+            font_weight_bold: "bold".to_string(),
+            bold_is_bright: true,
+            ligatures: false,
             theme: ThemeConfig::default(),
         }
     }
@@ -447,10 +474,7 @@ pub fn get_config(state: State<'_, Arc<Mutex<Config>>>) -> Config {
 /// Persist the config to disk and update the in-memory copy so newly-spawned
 /// shells pick up shell changes without a restart.
 #[tauri::command]
-pub fn save_config(
-    state: State<'_, Arc<Mutex<Config>>>,
-    config: Config,
-) -> Result<(), String> {
+pub fn save_config(state: State<'_, Arc<Mutex<Config>>>, config: Config) -> Result<(), String> {
     let path = config_path().ok_or_else(|| "HOME not set".to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -491,6 +515,7 @@ fn write_default(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -532,6 +557,12 @@ fontSize = 14
 cursorBlink = true
 cursorStyle = "block"
 scrollback = 5000
+lineHeight = 1.0
+letterSpacing = 0
+fontWeight = "normal"
+fontWeightBold = "bold"
+boldIsBright = true
+ligatures = false
 
 [appearance.theme]
 background = "#0e1014"

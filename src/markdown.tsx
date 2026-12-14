@@ -87,6 +87,24 @@ function parseInline(s: string): Inline[] {
   return nodes;
 }
 
+/** Last shell code block of a markdown answer (```sh / bash / zsh / shell, or
+ *  an untagged fence), trimmed, with any `$ ` prompt prefix dropped. */
+export function lastShellCommand(text: string): string | null {
+  const shellLang = /^(sh|bash|zsh|shell|console|fish)?$/i;
+  const blocks = parseMarkdown(text);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b.type !== "codeBlock" || !shellLang.test(b.lang)) continue;
+    const cmd = b.value
+      .split("\n")
+      .map((l) => l.replace(/^\s*\$\s+/, "").trim())
+      .filter(Boolean)
+      .join("\n");
+    if (cmd) return cmd;
+  }
+  return null;
+}
+
 function parseMarkdown(s: string): Block[] {
   const blocks: Block[] = [];
   const lines = s.split("\n");

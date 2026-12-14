@@ -29,7 +29,7 @@ function __lume_send_aliases
         set val (string trim -c '\'"' -- $val)
         test -n "$name"; and set payload "$payload$name"(printf '\t')"$val"(printf '\n')
     end
-    test -n "$payload"; and printf '\e]7733;%s\a' (printf '%s' "$payload" | base64 | tr -d '\n')
+    test -n "$payload" -a -n "$LUME_OSC_TOKEN"; and printf '\e]7733;%s;%s\a' "$LUME_OSC_TOKEN" (printf '%s' "$payload" | base64 | tr -d '\n')
 end
 
 function __lume_pre_prompt --on-event fish_prompt

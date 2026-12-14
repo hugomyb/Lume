@@ -27,7 +27,13 @@ fn fonts_dir() -> Option<PathBuf> {
 /// curated list of monospace families that ship with the OS. Users can always
 /// import their own font files on top of this.
 #[tauri::command]
-pub fn list_system_fonts() -> Vec<String> {
+pub async fn list_system_fonts() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(system_fonts_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn system_fonts_blocking() -> Vec<String> {
     let families = fc_list_families();
     if !families.is_empty() {
         return families;
@@ -246,7 +252,13 @@ pub fn import_font(file_name: String, data_b64: String) -> Result<String, String
 /// All imported fonts with their bytes (base64) so the frontend can register
 /// them at startup.
 #[tauri::command]
-pub fn list_custom_fonts() -> Vec<CustomFont> {
+pub async fn list_custom_fonts() -> Result<Vec<CustomFont>, String> {
+    tauri::async_runtime::spawn_blocking(custom_fonts_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn custom_fonts_blocking() -> Vec<CustomFont> {
     let Some(dir) = fonts_dir() else {
         return Vec::new();
     };

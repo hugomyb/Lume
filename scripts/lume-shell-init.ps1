@@ -36,9 +36,9 @@ function Global:__LumeAliasPayload {
         [void]$sb.Append([char]10)  # LF
     }
     $payload = $sb.ToString()
-    if ($payload.Length -eq 0) { return '' }
+    if ($payload.Length -eq 0 -or -not $env:LUME_OSC_TOKEN) { return '' }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
-    return "$esc]7733;$b64$bel"
+    return "$esc]7733;$($env:LUME_OSC_TOKEN);$b64$bel"
 }
 
 function Global:prompt {

@@ -58,10 +58,8 @@ pub fn list_workflows() -> Vec<Workflow> {
     // First run: create the directory and drop in a few starter workflows so
     // the palette isn't empty. We only seed when creating it fresh, never over
     // existing user files.
-    if !dir.exists() {
-        if std::fs::create_dir_all(&dir).is_ok() {
-            seed_examples(&dir);
-        }
+    if !dir.exists() && std::fs::create_dir_all(&dir).is_ok() {
+        seed_examples(&dir);
     }
 
     let mut out = Vec::new();
@@ -94,7 +92,7 @@ pub fn list_workflows() -> Vec<Workflow> {
         }
     }
 
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -335,8 +333,10 @@ arguments:
 
     #[test]
     fn default_alias_works() {
-        let wf: Workflow =
-            serde_yaml::from_str("name: x\ncommand: ls {{p}}\narguments:\n  - name: p\n    default: \".\"").unwrap();
+        let wf: Workflow = serde_yaml::from_str(
+            "name: x\ncommand: ls {{p}}\narguments:\n  - name: p\n    default: \".\"",
+        )
+        .unwrap();
         assert_eq!(wf.arguments[0].default_value.as_deref(), Some("."));
     }
 }

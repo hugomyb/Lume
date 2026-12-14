@@ -36,8 +36,8 @@ __lume_send_aliases() {
     val="${val#\'}"; val="${val%\'}"
     [[ -n "$name" ]] && payload+="${name}"$'\t'"${val}"$'\n'
   done < <(alias 2>/dev/null)
-  [[ -n "$payload" ]] && \
-    printf '\e]7733;%s\a' "$(printf '%s' "$payload" | base64 | tr -d '\n')"
+  [[ -n "$payload" && -n "$LUME_OSC_TOKEN" ]] && \
+    printf '\e]7733;%s;%s\a' "$LUME_OSC_TOKEN" "$(printf '%s' "$payload" | base64 | tr -d '\n')"
 }
 
 __lume_pre_prompt() {

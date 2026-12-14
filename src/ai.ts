@@ -44,11 +44,20 @@ export type AiState = {
   requestId: number | null;
   error: string | null;
   history: ChatMessage[]; // previous completed turns, excluding the streaming one
+  /** Secrets masked before the last request left (ai:redacted). */
+  redacted?: number;
+  /** Started in "explain the failure" mode: the answer carries a fixed command. */
+  failure?: boolean;
 };
 
 export type AiChunkEvent = {
   requestId: number;
   delta: string;
+};
+
+export type AiRedactedEvent = {
+  requestId: number;
+  count: number;
 };
 
 export type AiDoneEvent = {
@@ -100,8 +109,14 @@ export function aiExplainBlock(args: {
   output: string | null;
   exitCode: number;
   context?: BlockContext | null;
+  /** "failure": dedicated prompt (cause + one corrected command). */
+  mode?: "failure" | null;
 }): Promise<number> {
-  return invoke<number>("ai_explain_block", { ...args, context: args.context ?? null });
+  return invoke<number>("ai_explain_block", {
+    ...args,
+    context: args.context ?? null,
+    mode: args.mode ?? null,
+  });
 }
 
 export function aiChat(messages: ChatMessage[]): Promise<number> {

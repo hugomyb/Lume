@@ -176,18 +176,24 @@ export default function FileTree(props: {
   const [refreshKey, setRefreshKey] = createSignal(0);
   const [ctx, setCtx] = createSignal<Ctx | null>(null);
 
+  // Sequence number: after two quick `cd`s the older read_dir may resolve
+  // last; only the latest request is allowed to write the root.
+  let rootSeq = 0;
   const loadRoot = async () => {
+    const seq = ++rootSeq;
     const cwd = props.cwd();
     if (!cwd) {
       setRoot(null);
       return;
     }
     try {
-      setRoot(
-        await invoke<FsEntry[]>("read_dir", { path: cwd, showHidden: showHidden() })
-      );
+      const entries = await invoke<FsEntry[]>("read_dir", {
+        path: cwd,
+        showHidden: showHidden(),
+      });
+      if (seq === rootSeq) setRoot(entries);
     } catch {
-      setRoot([]);
+      if (seq === rootSeq) setRoot([]);
     }
   };
 

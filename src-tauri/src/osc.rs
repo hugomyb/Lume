@@ -5,7 +5,9 @@ pub enum OscEvent {
     PromptStart,
     PromptEnd,
     OutputStart,
-    OutputEnd { exit_code: i32 },
+    OutputEnd {
+        exit_code: i32,
+    },
     CommandLine(String),
     Cwd(String),
     /// Lume-specific (OSC 7733): the shell's alias list, base64-encoded as
@@ -39,6 +41,17 @@ pub struct FeedResult {
 pub struct OscParser {
     state: State,
     buf: Vec<u8>,
+    policy: Policy,
+}
+
+/// What the parser trusts. Terminal output is attacker-controllable (`cat` of
+/// a booby-trapped file, a remote ssh server), so the Lume-specific OSC 7733
+/// is only honoured with this session's secret, and OSC 7 only for local
+/// directories when `strict_cwd` is on.
+#[derive(Default)]
+struct Policy {
+    token: Option<String>,
+    strict_cwd: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,10 +67,26 @@ enum State {
 const MAX_OSC_LEN: usize = 1 << 16; // 64 KiB
 
 impl OscParser {
+    /// Lenient parser: OSC 7733 is always rejected (no token), OSC 7 is taken
+    /// at face value.
     pub fn new() -> Self {
         Self {
             state: State::Idle,
             buf: Vec::new(),
+            policy: Policy::default(),
+        }
+    }
+
+    /// Parser for a live pty session: OSC 7733 must carry `token`
+    /// (`7733;<token>;<base64>`), and OSC 7 must name an existing local
+    /// directory on this host.
+    pub fn for_session(token: String) -> Self {
+        Self {
+            policy: Policy {
+                token: Some(token),
+                strict_cwd: true,
+            },
+            ..Self::new()
         }
     }
 
@@ -105,7 +134,7 @@ impl OscParser {
                 }
                 State::InOsc => {
                     if b == 0x07 {
-                        finalize_osc(&self.buf, &mut passthrough, &mut events);
+                        finalize_osc(&self.buf, &self.policy, &mut passthrough, &mut events);
                         self.buf.clear();
                         self.state = State::Idle;
                     } else if b == 0x1b {
@@ -121,7 +150,7 @@ impl OscParser {
                 }
                 State::InOscSawEsc => {
                     if b == b'\\' {
-                        finalize_osc(&self.buf, &mut passthrough, &mut events);
+                        finalize_osc(&self.buf, &self.policy, &mut passthrough, &mut events);
                         // For ESC \ terminator, append the same terminator to
                         // passthrough only if the sequence wasn't 133. But
                         // finalize_osc handled the non-133 passthrough emit
@@ -153,8 +182,13 @@ impl OscParser {
     }
 }
 
-fn finalize_osc(buf: &[u8], passthrough: &mut Vec<u8>, events: &mut Vec<TimedEvent>) {
-    let event = parse_osc(buf);
+fn finalize_osc(
+    buf: &[u8],
+    policy: &Policy,
+    passthrough: &mut Vec<u8>,
+    events: &mut Vec<TimedEvent>,
+) {
+    let event = parse_osc(buf, policy);
     // OSC 133;A (PromptStart) and 133;B (PromptEnd) are forwarded so xterm can
     // capture their buffer positions via `registerOscHandler`:
     //   - A pins the prompt's buffer line for the "click block → scroll" feature.
@@ -163,15 +197,17 @@ fn finalize_osc(buf: &[u8], passthrough: &mut Vec<u8>, events: &mut Vec<TimedEve
     // The remaining 133 markers are pure meta — strip them so they don't end up
     // in captured output or render artifacts. OSC 7 (Cwd) is also forwarded so
     // xterm/other consumers can use it.
-    let consume = matches!(
-        event,
-        Some(
-            OscEvent::OutputStart
-                | OscEvent::OutputEnd { .. }
-                | OscEvent::CommandLine(_)
-                | OscEvent::Aliases(_)
-        )
-    );
+    // OSC 7733 is always stripped, valid token or not.
+    let consume = buf.starts_with(b"7733;")
+        || matches!(
+            event,
+            Some(
+                OscEvent::OutputStart
+                    | OscEvent::OutputEnd { .. }
+                    | OscEvent::CommandLine(_)
+                    | OscEvent::Aliases(_)
+            )
+        );
     if let Some(event) = event {
         events.push(TimedEvent {
             event,
@@ -192,7 +228,7 @@ fn flush_runaway(buf: &[u8], passthrough: &mut Vec<u8>) {
     passthrough.extend_from_slice(buf);
 }
 
-fn parse_osc(buf: &[u8]) -> Option<OscEvent> {
+fn parse_osc(buf: &[u8], policy: &Policy) -> Option<OscEvent> {
     let s = std::str::from_utf8(buf).ok()?;
 
     if let Some(rest) = s.strip_prefix("133;") {
@@ -217,26 +253,60 @@ fn parse_osc(buf: &[u8]) -> Option<OscEvent> {
     }
 
     if let Some(rest) = s.strip_prefix("7733;") {
-        return Some(OscEvent::Aliases(rest.to_string()));
+        let (tok, payload) = rest.split_once(';')?;
+        let expected = policy.token.as_deref()?;
+        if !ct_eq(tok.as_bytes(), expected.as_bytes()) {
+            return None;
+        }
+        return Some(OscEvent::Aliases(payload.to_string()));
     }
 
     if let Some(rest) = s.strip_prefix("7;") {
         // Format usually: file://hostname/path/to/dir
         // We tolerate plain paths too.
-        let path = if let Some(after_scheme) = rest.strip_prefix("file://") {
-            // Skip the hostname segment (everything before the first '/').
+        let (host, path) = if let Some(after_scheme) = rest.strip_prefix("file://") {
+            // The hostname is everything before the first '/'.
             match after_scheme.find('/') {
-                Some(slash) => &after_scheme[slash..],
-                None => after_scheme,
+                Some(slash) => (&after_scheme[..slash], &after_scheme[slash..]),
+                None => (after_scheme, after_scheme),
             }
         } else {
-            rest
+            ("", rest)
         };
         let decoded = normalize_cwd(percent_decode(path));
+        if policy.strict_cwd && !(is_local_host(host) && std::path::Path::new(&decoded).is_dir()) {
+            return None;
+        }
         return Some(OscEvent::Cwd(decoded));
     }
 
     None
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Empty, `localhost` or this machine's hostname (what shells put in OSC 7).
+fn is_local_host(host: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    local_hostname().is_some_and(|h| h.eq_ignore_ascii_case(host))
+}
+
+fn local_hostname() -> Option<String> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let from_env = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok();
+        from_env
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+    })
+    .clone()
 }
 
 /// `file://host/C:/path` decodes to `/C:/path`; strip the leading slash before
@@ -449,7 +519,7 @@ mod tests {
     fn caps_buffer_on_runaway() {
         let mut p = OscParser::new();
         let mut bytes = vec![0x1b, b']'];
-        bytes.extend(std::iter::repeat(b'a').take(MAX_OSC_LEN + 100));
+        bytes.extend(std::iter::repeat_n(b'a', MAX_OSC_LEN + 100));
         let r = p.feed(&bytes);
         assert!(r.events.is_empty());
         // After runaway, parser should accept new sequences again
@@ -463,13 +533,54 @@ mod tests {
         let mut bytes = vec![0x1b, b']'];
         // Fill the buffer to exactly MAX, then ESC + a non-backslash byte so
         // the overflow triggers in the InOscSawEsc branch.
-        bytes.extend(std::iter::repeat(b'a').take(MAX_OSC_LEN));
+        bytes.extend(std::iter::repeat_n(b'a', MAX_OSC_LEN));
         bytes.push(0x1b);
         bytes.push(b'x');
         let r = p.feed(&bytes);
         assert!(r.events.is_empty());
         // The byte that triggered the flush must not be dropped.
         assert!(r.passthrough.ends_with(b"\x1bx"));
+    }
+
+    #[test]
+    fn aliases_require_the_session_token() {
+        let mut p = OscParser::for_session("sekret".into());
+        let ok = p.feed(b"before\x1b]7733;sekret;YWI=\x07after");
+        assert_eq!(events_only(&ok), vec![OscEvent::Aliases("YWI=".into())]);
+        assert_eq!(ok.passthrough, b"beforeafter");
+        for bad in [
+            &b"\x1b]7733;wrong;YWI=\x07"[..],
+            b"\x1b]7733;YWI=\x07",
+            b"\x1b]7733;;YWI=\x07",
+        ] {
+            let r = p.feed(bad);
+            assert!(r.events.is_empty());
+            // Forged sequences are swallowed, not shown.
+            assert!(r.passthrough.is_empty());
+        }
+    }
+
+    #[test]
+    fn lenient_parser_never_accepts_aliases() {
+        let mut p = OscParser::new();
+        let r = p.feed(b"\x1b]7733;anything;YWI=\x07");
+        assert!(r.events.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn strict_cwd_checks_host_and_existence() {
+        let mut p = OscParser::for_session("t".into());
+        let tmp = std::env::temp_dir();
+        let t = tmp.display();
+        let local = p.feed(format!("\x1b]7;file://{t}\x07").as_bytes());
+        assert_eq!(events_only(&local), vec![OscEvent::Cwd(t.to_string())]);
+        let lh = p.feed(format!("\x1b]7;file://localhost{t}\x07").as_bytes());
+        assert_eq!(lh.events.len(), 1);
+        let remote = p.feed(format!("\x1b]7;file://evil.example{t}\x07").as_bytes());
+        assert!(remote.events.is_empty());
+        let missing = p.feed(b"\x1b]7;file:///definitely/not/a/dir\x07");
+        assert!(missing.events.is_empty());
     }
 
     #[test]

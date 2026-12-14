@@ -5,8 +5,8 @@
 //!
 //! A plain append-only file (no SQLite): appends are one `write`, a search is
 //! a linear scan of a few MB at most, and the file stays greppable. It is
-//! compacted to the newest `KEEP_LINES` entries once it grows past
-//! `MAX_BYTES`.
+//! compacted to roughly half of `MAX_BYTES` (newest entries kept) once it
+//! grows past it. Created 0600 on unix: commands can carry secrets.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 const FILE_NAME: &str = "history.jsonl";
 /// Compact once the file passes this size…
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// …down to this many newest entries.
-const KEEP_LINES: usize = 20_000;
+/// …down to about this many bytes of newest entries.
+const KEEP_BYTES: u64 = MAX_BYTES / 2;
 /// Commands longer than this are not worth recalling (pasted scripts).
 const MAX_CMD_LEN: usize = 2000;
 
@@ -97,8 +97,7 @@ fn append_to(path: &std::path::Path, mut entry: HistoryEntry) -> Result<(), Stri
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
+    let mut f = private_options()
         .append(true)
         .open(path)
         .map_err(|e| e.to_string())?;
@@ -111,21 +110,55 @@ fn append_to(path: &std::path::Path, mut entry: HistoryEntry) -> Result<(), Stri
     Ok(())
 }
 
-/// Rewrite the file keeping only the newest `KEEP_LINES` lines. Called with
-/// the lock held. Written to a temp file then renamed, so a crash mid-way
-/// never truncates the history.
+/// OpenOptions that create the file readable by the owner only (0600).
+fn private_options() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Rewrite the file keeping the newest lines, about `KEEP_BYTES` of them.
+/// Called with the lock held. Written to a temp file then renamed, so a crash
+/// mid-way never truncates the history. Sizing by bytes (not lines) means a
+/// compaction frees about half the file, so it doesn't re-trigger on the very
+/// next append.
 fn compact(path: &std::path::Path) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
-    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() <= KEEP_LINES {
+    if (content.len() as u64) <= KEEP_BYTES {
         return;
     }
-    let kept = lines[lines.len() - KEEP_LINES..].join("\n") + "\n";
+    let mut start = content.len() - KEEP_BYTES as usize;
+    // Land on a line boundary: skip the partial line we cut into.
+    match content[start.min(content.len())..].find('\n') {
+        Some(i) if content.is_char_boundary(start) => start += i + 1,
+        _ => {
+            while !content.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+    }
+    let kept: String = content[start..]
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!("{l}\n"))
+        .collect();
     let tmp = path.with_extension("jsonl.tmp");
-    if std::fs::write(&tmp, kept).is_ok() {
+    let written = private_options()
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(kept.as_bytes()));
+    if written.is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -150,20 +183,47 @@ pub fn history_clear() -> Result<(), String> {
 /// Every remaining word must appear in the command (case-insensitive).
 /// Results are deduplicated by command line, newest first.
 #[tauri::command]
-pub fn history_search(query: String, cwd: Option<String>, limit: Option<usize>) -> Vec<HistoryHit> {
-    let Some(path) = history_path() else {
-        return Vec::new();
+pub async fn history_search(
+    query: String,
+    cwd: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<HistoryHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = history_path() else {
+            return Vec::new();
+        };
+        let content = read_cached(&path);
+        search_in(
+            &content,
+            &query,
+            cwd.as_deref(),
+            limit.unwrap_or(200).min(1000),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// File content cached in memory, invalidated by (mtime, size): typing in the
+/// palette fires a search per keystroke, and the file is up to a few MB.
+fn read_cached(path: &std::path::Path) -> std::sync::Arc<String> {
+    type Cache = Option<(std::time::SystemTime, u64, std::sync::Arc<String>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let _g = lock().lock();
+    let Ok(meta) = std::fs::metadata(path) else {
+        *cache.lock() = None;
+        return Default::default();
     };
-    let content = {
-        let _g = lock().lock();
-        std::fs::read_to_string(&path).unwrap_or_default()
-    };
-    search_in(
-        &content,
-        &query,
-        cwd.as_deref(),
-        limit.unwrap_or(200).min(1000),
-    )
+    let key = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    if let Some((m, l, c)) = &*cache.lock() {
+        if (*m, *l) == key {
+            return c.clone();
+        }
+    }
+    let content = std::sync::Arc::new(std::fs::read_to_string(path).unwrap_or_default());
+    *cache.lock() = Some((key.0, key.1, content.clone()));
+    content
 }
 
 #[derive(Default, Debug)]
@@ -377,20 +437,35 @@ mod tests {
         assert_eq!(content.lines().count(), 1);
         assert!(content.contains("ls -la"));
 
-        // Compaction keeps the newest KEEP_LINES lines.
-        let many: String = (0..KEEP_LINES + 10)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Compaction keeps the newest lines, about half of MAX_BYTES.
+        let n = (MAX_BYTES as usize / 30) + 100;
+        let many: String = (0..n)
             .map(|i| format!("{{\"cmd\":\"c{i}\",\"ts\":{i}}}\n"))
             .collect();
         std::fs::write(&path, many).unwrap();
         compact(&path);
         let content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(content.lines().count(), KEEP_LINES);
+        let len = content.len() as u64;
+        assert!(len <= KEEP_BYTES && len > KEEP_BYTES / 2, "len={len}");
+        // Every kept line is whole JSON, the newest one is last.
+        assert!(content
+            .lines()
+            .all(|l| l.starts_with('{') && l.ends_with('}')));
         assert!(content
             .lines()
             .last()
             .unwrap()
-            .contains(&format!("c{}", KEEP_LINES + 9)));
+            .contains(&format!("c{}\"", n - 1)));
         assert!(!content.contains("\"c9\""));
+        #[cfg(unix)]
+        assert!(!path.with_extension("jsonl.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

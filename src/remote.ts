@@ -17,6 +17,8 @@ export type RemoteInfo = {
   url: string;
   /** LAN URL carrying the one-time pairing secret (QR code), while open. */
   pairUrl: string | null;
+  /** False: bound to 127.0.0.1, only the tunnel reaches it (`url` is ""). */
+  lanAccess: boolean;
   /** Public cross-network URL via cloudflared, once it's up. */
   publicUrl: string | null;
   publicPairUrl: string | null;

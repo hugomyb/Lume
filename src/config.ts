@@ -24,6 +24,8 @@ export type Theme = {
   brightWhite: string;
 };
 
+export type FontWeight = "normal" | "500" | "600" | "bold";
+
 export type CursorStyle = "block" | "bar" | "underline";
 
 export type Appearance = {
@@ -32,6 +34,16 @@ export type Appearance = {
   cursorBlink: boolean;
   cursorStyle: CursorStyle;
   scrollback: number;
+  /** Row height as a multiple of the font height (1.0 to 2.0). */
+  lineHeight: number;
+  /** Extra horizontal space per cell, in px (-2 to 10). */
+  letterSpacing: number;
+  fontWeight: FontWeight;
+  fontWeightBold: FontWeight;
+  /** Bold text in ANSI colors 0-7 uses the bright 8-15 variants. */
+  boldIsBright: boolean;
+  /** Programming ligatures (Linux native renderer only for now). */
+  ligatures: boolean;
   theme: Theme;
 };
 
@@ -49,6 +61,8 @@ export type RemoteSettings = {
   port: number;
   /** Open the cloudflared Internet tunnel automatically when installed. */
   autoTunnel: boolean;
+  /** Listen on the local network. Off: only the Internet tunnel can reach this Lume. */
+  lanAccess: boolean;
 };
 
 export type HistorySettings = {
@@ -103,6 +117,10 @@ export type AiConfig = {
   apiBaseUrl: string;
   apiApiKey: string;
   apiModel: string;
+  /** Mask secrets in every text sent to the AI provider. */
+  redactSecrets: boolean;
+  /** Explain a failed command automatically. */
+  autoExplainFailures: boolean;
 };
 
 export type FileTreeConfig = {
@@ -172,6 +190,12 @@ export const DEFAULT_CONFIG: Config = {
     cursorBlink: true,
     cursorStyle: "block",
     scrollback: 5000,
+    lineHeight: 1,
+    letterSpacing: 0,
+    fontWeight: "normal",
+    fontWeightBold: "bold",
+    boldIsBright: true,
+    ligatures: false,
     theme: DEFAULT_THEME,
   },
   behavior: { focusFollowsMouse: false, showGitBranch: true, persistBlocks: true },
@@ -193,6 +217,8 @@ export const DEFAULT_CONFIG: Config = {
     apiBaseUrl: "",
     apiApiKey: "",
     apiModel: "",
+    redactSecrets: true,
+    autoExplainFailures: false,
   },
   fileTree: {
     dirList: "ls -la {path}",
@@ -201,7 +227,7 @@ export const DEFAULT_CONFIG: Config = {
     fileEdit: "nano {path}",
     fileOpen: "${EDITOR:-nano} {path}",
   },
-  remote: { port: 4530, autoTunnel: true },
+  remote: { port: 4530, autoTunnel: true, lanAccess: true },
   history: {
     enabled: true,
     ignore: ["*password*", "*passwd*", "*secret*", "*token*", "*api_key*", "*apikey*"],

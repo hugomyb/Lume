@@ -28,15 +28,18 @@ export default function RemoteDialog(props: {
   const pairUrl = () => {
     const i = props.info();
     if (!i || !i.running) return "";
-    return (usesTunnel() ? i.publicPairUrl : i.pairUrl) ?? "";
+    // With LAN access off the backend reports an empty LAN url / null pairUrl:
+    // only the tunnel address is valid then.
+    return (usesTunnel() || !i.pairUrl ? i.publicPairUrl : i.pairUrl) ?? "";
   };
   /** Address for devices that are already paired (no secret in it). */
   const shareUrl = () => {
     const i = props.info();
     if (!i || !i.running) return "";
-    return (usesTunnel() ? i.publicUrl : i.url) ?? "";
+    return (usesTunnel() || !i.url ? i.publicUrl : i.url) ?? "";
   };
-  const pending = () => usesTunnel() && !props.info()?.publicUrl;
+  const pending = () =>
+    (usesTunnel() || props.info()?.url === "") && !props.info()?.publicUrl;
   const pairingOpen = () => props.info()?.pairingExpiresIn != null;
   const clients = () => props.info()?.clients ?? 0;
 

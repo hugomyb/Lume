@@ -32,7 +32,10 @@ pub fn fs_complete(cwd: String, token: String) -> Vec<FsEntry> {
 #[tauri::command]
 pub fn read_dir(path: String, show_hidden: bool) -> Result<Vec<FsEntry>, String> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())?.flatten() {
+    for entry in std::fs::read_dir(&path)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') && !show_hidden {
             continue;

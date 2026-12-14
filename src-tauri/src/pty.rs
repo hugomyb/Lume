@@ -6,6 +6,7 @@ use std::thread;
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use bytes::Bytes;
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Serialize;
@@ -24,15 +25,74 @@ pub struct PtySession {
     backend: Backend,
     cwd: Arc<Mutex<Option<String>>>,
     /// Raw terminal output, fanned out to remote-control subscribers.
-    output_tx: broadcast::Sender<Vec<u8>>,
-    /// Recent raw output (capped ring) so a remote client that (re)connects can
-    /// reconstruct the current screen + scrollback instead of seeing a blank one.
-    replay: Arc<Mutex<Vec<u8>>>,
-    /// Total passthrough bytes ever emitted (absolute stream offset). Lets a
-    /// consumer that resyncs from a snapshot of another consumer's state (the
-    /// native grid rebuilding from xterm's serialized buffer) line the two
-    /// streams up byte-exactly. Updated under the `replay` lock.
-    total_out: Arc<Mutex<u64>>,
+    output_tx: broadcast::Sender<Chunk>,
+    /// Recent raw output (capped) so a remote client that (re)connects can
+    /// reconstruct the current screen + scrollback instead of seeing a blank
+    /// one. It also tracks the absolute stream offset (total passthrough bytes
+    /// ever emitted), which lets a consumer that resyncs from a snapshot of
+    /// another consumer's state (the native grid rebuilding from xterm's
+    /// serialized buffer) line the two streams up byte-exactly.
+    replay: Arc<Mutex<ReplayBuf>>,
+}
+
+/// One block of raw output on the fan-out, with its absolute stream offset.
+/// Cloning is cheap (`Bytes` is refcounted), so each subscriber sees the same
+/// allocation.
+#[derive(Clone)]
+pub struct Chunk {
+    pub start: u64,
+    pub data: Bytes,
+}
+
+/// Capped buffer of the most recent output, addressed by absolute stream
+/// offset. Contiguous `Vec` with a moving start: trimming is a pointer bump,
+/// and the memmove happens only once per `MAX_REPLAY` bytes (amortised O(1)
+/// instead of a 256 KiB drain per block).
+#[derive(Default)]
+pub struct ReplayBuf {
+    buf: Vec<u8>,
+    /// Index of the first live byte in `buf`.
+    head: usize,
+    /// Absolute offset of `buf[head]`.
+    base: u64,
+}
+
+impl ReplayBuf {
+    fn live(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
+    /// Absolute offset one past the last byte (total bytes ever pushed).
+    pub fn end(&self) -> u64 {
+        self.base + self.live().len() as u64
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        let over = self.live().len().saturating_sub(MAX_REPLAY);
+        if over > 0 {
+            self.head += over;
+            self.base += over as u64;
+            if self.head >= MAX_REPLAY {
+                self.buf.drain(..self.head);
+                self.head = 0;
+            }
+        }
+    }
+
+    /// Bytes in the absolute range `[from, to)`, or None when `from` already
+    /// fell out of the buffer. `to` is clamped to the end.
+    pub fn range(&self, from: u64, to: u64) -> Option<&[u8]> {
+        if from < self.base {
+            return None;
+        }
+        let live = self.live();
+        let a = ((from - self.base) as usize).min(live.len());
+        let b = (to.saturating_sub(self.base) as usize)
+            .min(live.len())
+            .max(a);
+        Some(&live[a..b])
+    }
 }
 
 /// What a session's bytes are written to / resized through.
@@ -106,30 +166,61 @@ impl Backend {
 /// SIGTERM after 1 s and SIGKILL after 3 s for whatever ignored the hangup.
 /// Background jobs started with `nohup … &` aren't in the foreground group
 /// and are left alone, as in other terminals.
+///
+/// The deferred signals only go out if the group leader is still the very
+/// process we hung up (same start time): once the group is gone its id can be
+/// recycled for an unrelated process, which must never receive them.
 #[cfg(unix)]
 fn terminate_process_group(pgid: libc::pid_t) {
     if pgid <= 1 {
         return;
     }
-    let alive = move || unsafe { libc::killpg(pgid, 0) } == 0;
+    let started = process_start_time(pgid);
     unsafe {
         libc::killpg(pgid, libc::SIGHUP);
     }
+    // Can't identify the leader: the hangup is all we dare to send.
+    let Some(started) = started else { return };
+    let still_ours = move || {
+        process_start_time(pgid).as_deref() == Some(started.as_str())
+            && unsafe { libc::killpg(pgid, 0) } == 0
+    };
     thread::spawn(move || {
         thread::sleep(std::time::Duration::from_secs(1));
-        if !alive() {
+        if !still_ours() {
             return;
         }
         unsafe {
             libc::killpg(pgid, libc::SIGTERM);
         }
         thread::sleep(std::time::Duration::from_secs(2));
-        if alive() {
+        if still_ours() {
             unsafe {
                 libc::killpg(pgid, libc::SIGKILL);
             }
         }
     });
+}
+
+/// An opaque token identifying a process incarnation (its start time), or
+/// None if it doesn't exist / can't be read.
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: libc::pid_t) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm (field 2) may contain spaces and parens: split after the last ')'.
+    // Fields after it start at 3 (state); starttime is field 22.
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(19).map(str::to_string)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_start_time(pid: libc::pid_t) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !t.is_empty()).then_some(t)
 }
 
 /// `Write` end of a remote session: bytes become `RemoteCtl::Input` messages.
@@ -152,9 +243,8 @@ impl Write for RemoteWriter {
 /// point-to-point channel to xterm.
 #[derive(Clone)]
 pub struct OutputSink {
-    replay: Arc<Mutex<Vec<u8>>>,
-    total_out: Arc<Mutex<u64>>,
-    output_tx: broadcast::Sender<Vec<u8>>,
+    replay: Arc<Mutex<ReplayBuf>>,
+    output_tx: broadcast::Sender<Chunk>,
     on_output: Channel<InvokeResponseBody>,
 }
 
@@ -169,14 +259,13 @@ impl OutputSink {
         // boundary.
         {
             let mut rb = self.replay.lock();
-            rb.extend_from_slice(&bytes);
-            let len = rb.len();
-            if len > MAX_REPLAY {
-                rb.drain(..len - MAX_REPLAY);
-            }
-            *self.total_out.lock() += bytes.len() as u64;
+            let start = rb.end();
+            rb.push(&bytes);
             if self.output_tx.receiver_count() > 0 {
-                let _ = self.output_tx.send(bytes.clone());
+                let _ = self.output_tx.send(Chunk {
+                    start,
+                    data: Bytes::copy_from_slice(&bytes),
+                });
             }
         }
         // Point-to-point channel with a raw (non-base64, non-JSON) payload:
@@ -197,15 +286,32 @@ impl PtyManager {
     /// client replays the snapshot to reconstruct the current screen. The `u64`
     /// is the absolute stream offset of the snapshot's END (= total bytes ever
     /// emitted at that point).
-    pub fn attach(&self, id: u64) -> Option<(Vec<u8>, u64, broadcast::Receiver<Vec<u8>>)> {
+    pub fn attach(&self, id: u64) -> Option<(Vec<u8>, u64, broadcast::Receiver<Chunk>)> {
         let sessions = self.sessions.lock();
         let s = sessions.get(&id)?;
         let rb = s.replay.lock();
-        let snapshot = rb.clone();
-        let offset = *s.total_out.lock();
+        let snapshot = rb.live().to_vec();
+        let offset = rb.end();
         let rx = s.output_tx.subscribe();
         drop(rb);
         Some((snapshot, offset, rx))
+    }
+
+    /// Copy of the absolute range `[from, to)` of a session's recent output,
+    /// or None if the session is gone or `from` already left the buffer.
+    pub fn replay_range(&self, id: u64, from: u64, to: u64) -> Option<Vec<u8>> {
+        let replay = self.sessions.lock().get(&id)?.replay.clone();
+        let rb = replay.lock();
+        rb.range(from, to).map(<[u8]>::to_vec)
+    }
+
+    /// Everything a session emitted from absolute offset `from` up to now,
+    /// with the offset it ends at; None if `from` already left the buffer.
+    pub fn replay_from(&self, id: u64, from: u64) -> Option<(Vec<u8>, u64)> {
+        let replay = self.sessions.lock().get(&id)?.replay.clone();
+        let rb = replay.lock();
+        let end = rb.end();
+        rb.range(from, end).map(|b| (b.to_vec(), end))
     }
 
     /// Write raw bytes to a session. Returns false if the id is unknown.
@@ -236,10 +342,9 @@ impl PtyManager {
         on_output: Channel<InvokeResponseBody>,
     ) -> (u64, OutputSink) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (output_tx, _) = broadcast::channel::<Vec<u8>>(128);
+        let (output_tx, _) = broadcast::channel::<Chunk>(128);
         let sink = OutputSink {
-            replay: Arc::new(Mutex::new(Vec::new())),
-            total_out: Arc::new(Mutex::new(0)),
+            replay: Arc::new(Mutex::new(ReplayBuf::default())),
             output_tx: output_tx.clone(),
             on_output,
         };
@@ -251,7 +356,6 @@ impl PtyManager {
                 cwd: Arc::new(Mutex::new(None)),
                 output_tx,
                 replay: sink.replay.clone(),
-                total_out: sink.total_out.clone(),
             },
         );
         (id, sink)
@@ -289,7 +393,6 @@ struct PtyExitEvent {
     id: u64,
 }
 
-
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct PtyCwdEvent {
@@ -308,6 +411,13 @@ struct AliasItem {
 struct PtyAliasesEvent {
     id: u64,
     items: Vec<AliasItem>,
+}
+
+/// 16 random bytes, hex-encoded.
+fn new_osc_token() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("getrandom");
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn resolve_shell(cfg: &ShellConfig) -> (String, Vec<String>) {
@@ -384,6 +494,10 @@ fn spawn_impl(
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("LUME_TERM", "1");
+    // Per-session secret the shell-integration scripts put in their OSC 7733
+    // sequences: anything else printing to the terminal can't forge them.
+    let osc_token = new_osc_token();
+    cmd.env("LUME_OSC_TOKEN", &osc_token);
     // Strip AppImage env pollution (PYTHONHOME/PYTHONPATH, mount paths) so tools
     // and hooks run inside the terminal aren't broken by the bundle.
     crate::env_fix::sanitize_pty(&mut cmd);
@@ -403,7 +517,9 @@ fn spawn_impl(
     let killer = child.clone_killer();
     drop(pair.slave);
 
-    let writer = Arc::new(Mutex::new(pair.master.take_writer().context("take_writer")?));
+    let writer = Arc::new(Mutex::new(
+        pair.master.take_writer().context("take_writer")?,
+    ));
     let mut reader = pair.master.try_clone_reader().context("clone_reader")?;
 
     let id = pty_state.next_id.fetch_add(1, Ordering::Relaxed);
@@ -417,10 +533,9 @@ fn spawn_impl(
     // overwritten (2048 × 64 KiB reads ≈ 128 MiB parked per pane after a burst);
     // 128 absorbs consumer latency, and the 256 KiB replay buffer already
     // covers reconnect/resync.
-    let (output_tx, _) = broadcast::channel::<Vec<u8>>(128);
+    let (output_tx, _) = broadcast::channel::<Chunk>(128);
     let sink = OutputSink {
-        replay: Arc::new(Mutex::new(Vec::<u8>::new())),
-        total_out: Arc::new(Mutex::new(0u64)),
+        replay: Arc::new(Mutex::new(ReplayBuf::default())),
         output_tx: output_tx.clone(),
         on_output,
     };
@@ -436,7 +551,6 @@ fn spawn_impl(
             cwd,
             output_tx,
             replay: sink.replay.clone(),
-            total_out: sink.total_out.clone(),
         },
     );
 
@@ -451,12 +565,12 @@ fn spawn_impl(
         let app = app.clone();
         thread::spawn(move || {
             const MAX_CAPTURE: usize = 1024 * 1024; // 1 MiB
-            // Large read buffer: under heavy output (cat, builds, `yes`) the
-            // kernel delivers more bytes per read, so we emit far fewer Tauri
-            // events (each event costs a base64 encode + IPC hop) for the same
-            // throughput — the dominant CPU cost of a terminal.
+                                                    // Large read buffer: under heavy output (cat, builds, `yes`) the
+                                                    // kernel delivers more bytes per read, so we emit far fewer Tauri
+                                                    // events (each event costs a base64 encode + IPC hop) for the same
+                                                    // throughput — the dominant CPU cost of a terminal.
             let mut buf = [0u8; 65536];
-            let mut parser = OscParser::new();
+            let mut parser = OscParser::for_session(osc_token);
             let mut capturing = false;
             let mut output_buf: Vec<u8> = Vec::new();
 
@@ -486,37 +600,29 @@ fn spawn_impl(
                                     );
                                 }
                                 OscEvent::OutputEnd { exit_code } => {
-                                    let mut block = BlockEvent::from_osc(
-                                        id,
-                                        OscEvent::OutputEnd { exit_code },
-                                    );
+                                    let mut block =
+                                        BlockEvent::from_osc(id, OscEvent::OutputEnd { exit_code });
                                     if !output_buf.is_empty() {
                                         block.output_b64 = Some(B64.encode(&output_buf));
                                     }
+                                    // Can be ~1.4 MB of base64: only the main
+                                    // window consumes it, don't broadcast.
                                     let _ = app.emit("pty:block", block);
                                     capturing = false;
                                     output_buf.clear();
                                 }
                                 OscEvent::Cwd(path) => {
                                     *cwd_for_reader.lock() = Some(path.clone());
-                                    let _ = app.emit(
-                                        "pty:cwd",
-                                        PtyCwdEvent { id, cwd: path },
-                                    );
+                                    let _ = app.emit("pty:cwd", PtyCwdEvent { id, cwd: path });
                                 }
                                 OscEvent::Aliases(b64) => {
                                     if let Some(items) = decode_aliases(&b64) {
-                                        let _ = app.emit(
-                                            "pty:aliases",
-                                            PtyAliasesEvent { id, items },
-                                        );
+                                        let _ =
+                                            app.emit("pty:aliases", PtyAliasesEvent { id, items });
                                     }
                                 }
                                 other => {
-                                    let _ = app.emit(
-                                        "pty:block",
-                                        BlockEvent::from_osc(id, other),
-                                    );
+                                    let _ = app.emit("pty:block", BlockEvent::from_osc(id, other));
                                 }
                             }
                         }
@@ -668,6 +774,25 @@ fn _assert_send_sync() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_buf_keeps_tail_and_absolute_offsets() {
+        let mut rb = ReplayBuf::default();
+        let chunk = vec![7u8; 100_000];
+        for i in 0..10u8 {
+            let mut c = chunk.clone();
+            c[0] = i;
+            rb.push(&c);
+        }
+        assert_eq!(rb.end(), 1_000_000);
+        assert_eq!(rb.live().len(), MAX_REPLAY);
+        // Chunk 9 starts at 900_000 and is fully retained.
+        assert_eq!(rb.range(900_000, 900_001), Some(&[9u8][..]));
+        assert_eq!(rb.range(900_000, 1_000_000).unwrap().len(), 100_000);
+        assert!(rb.range(0, 10).is_none());
+        // `to` beyond the end is clamped.
+        assert_eq!(rb.range(999_990, 2_000_000).unwrap().len(), 10);
+    }
 
     #[test]
     fn decode_aliases_parses_name_tab_value() {

@@ -39,6 +39,29 @@ export function stripAnsi(s: string): string {
     .replace(/\x1b[()][\x20-\x7e]/g, "");
 }
 
+/** Terminal output as plain text, the way it ended up on screen: escapes
+ *  stripped and carriage returns applied (zsh's PROMPT_SP writes a reverse
+ *  "%" + padding then \r to erase it; progress bars redraw with \r). Used
+ *  for what is sent to the AI, which otherwise sees control-sequence noise. */
+export function plainOutput(s: string): string {
+  return stripAnsi(s)
+    .replace(/\x1b./g, "")
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line;
+      let out = "";
+      for (const seg of line.split("\r")) {
+        out = seg + out.slice(seg.length);
+      }
+      return out;
+    })
+    .map((l) => l.trimEnd())
+    .join("\n")
+    .replace(/\n+$/, "")
+    // Lone PROMPT_SP marker left on the last line.
+    .replace(/\n?%$/, "");
+}
+
 // Decode a base64 PTY chunk into a UTF-8 string (best-effort: any incomplete
 // trailing UTF-8 sequence becomes a replacement char, but full chunks captured
 // between OSC markers are nearly always complete).

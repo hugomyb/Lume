@@ -10,6 +10,8 @@ mod env_fix;
 mod fonts;
 mod git;
 mod history;
+#[cfg(target_os = "linux")]
+mod native_grid;
 mod notify;
 mod osc;
 mod paths;
@@ -23,8 +25,6 @@ mod ssh;
 mod update;
 mod workflows;
 mod workspaces;
-#[cfg(target_os = "linux")]
-mod native_grid;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

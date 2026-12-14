@@ -13,12 +13,14 @@ use notify_rust::{Hint, Timeout};
 /// dedicated OS thread (outside tokio) and joining it lets us surface the real
 /// error back to the frontend.
 #[tauri::command]
-pub fn notify(
+pub async fn notify(
     title: String,
     body: String,
     icon: Option<String>,
     sound: Option<bool>,
 ) -> Result<(), String> {
+    // Own OS thread (outside tokio, see above); the async command just waits
+    // for it on a blocking-pool thread so the main thread stays free.
     let handle = std::thread::spawn(move || -> Result<(), String> {
         let mut n = Notification::new();
         n.summary(&title).body(&body);
@@ -64,7 +66,7 @@ pub fn notify(
 
         n.show().map(|_| ()).map_err(|e| e.to_string())
     });
-    match handle.join() {
+    tauri::async_runtime::spawn_blocking(move || match handle.join() {
         Ok(res) => {
             if let Err(ref e) = res {
                 eprintln!("[notify] show failed: {e}");
@@ -72,5 +74,7 @@ pub fn notify(
             res
         }
         Err(_) => Err("notify thread panicked".to_string()),
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

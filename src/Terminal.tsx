@@ -19,8 +19,15 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { copyText } from "./clipboard";
+import { scanBuffer, startQuickSelect } from "./quickSelect";
+import { listen } from "@tauri-apps/api/event";
+import {
+  subscribeGlobalPaneEvent,
+  subscribePaneEvent,
+  type PaneSubscription,
+} from "./paneEvents";
 import "@xterm/xterm/css/xterm.css";
 import { type Appearance, toXtermTheme } from "./config";
 import { IconChevronDown, IconChevronUp, IconX } from "./icons";
@@ -85,6 +92,10 @@ type TerminalProps = {
   onAltScreenReady?: (isAltScreen: () => boolean) => void;
   /** Exposes a fn that opens the in-terminal scrollback search bar. */
   onSearchReady?: (openSearch: () => void) => void;
+  /** Exposes a fn that starts quick select (labelled hints on the viewport). */
+  onQuickSelectReady?: (start: () => void) => void;
+  /** Shows a short app-level toast. */
+  onToast?: (msg: string) => void;
   /** Fired when the per-block copy button is clicked, with the block's opaque
    *  marker id (see `onBlockLine`). */
   onCopyBlock?: (markerId: number) => void;
@@ -166,13 +177,42 @@ const NATIVE_GRID = (() => {
   }
 })();
 
+// One shared slow tick for every native-grid pane (instead of one interval
+// per pane): catches position-only moves (e.g. a sidebar opening shifts the
+// pane without resizing it, which ResizeObserver can't see). Runs only while
+// at least one watcher is registered; each watcher skips hidden panes.
+const layoutWatchers = new Set<() => void>();
+let layoutTimer: ReturnType<typeof setInterval> | undefined;
+const runLayoutWatchers = () => {
+  for (const fn of layoutWatchers) fn();
+};
+function watchLayout(fn: () => void): () => void {
+  layoutWatchers.add(fn);
+  layoutTimer ??= setInterval(() => {
+    if (!document.hidden) runLayoutWatchers();
+  }, 500);
+  window.addEventListener("resize", runLayoutWatchers);
+  return () => {
+    layoutWatchers.delete(fn);
+    if (layoutWatchers.size === 0) {
+      if (layoutTimer) clearInterval(layoutTimer);
+      layoutTimer = undefined;
+      window.removeEventListener("resize", runLayoutWatchers);
+    }
+  };
+}
+
+function onAliases(p: { items?: AliasItem[] }) {
+  if (p.items?.length) recordAliases(p.items);
+}
+
 export default function Terminal(props: TerminalProps) {
   let containerRef: HTMLDivElement | undefined;
   let term: XTerm | undefined;
   let fit: FitAddon | undefined;
   let ptyId: number | undefined;
   let nativeGridAttached = false;
-  let nativeGridPoll: ReturnType<typeof setInterval> | undefined;
+  let nativeGridUnwatch: (() => void) | undefined;
   // Set by the native-grid attach: called from the selection-service refresh
   // patch below so the native highlight follows the drag LIVE (xterm's public
   // onSelectionChange only fires on mouseup).
@@ -182,10 +222,11 @@ export default function Terminal(props: TerminalProps) {
   // and is idempotent — it replaces the model and retires the glyph cache).
   let nativeGridReattach: (() => void) | null = null;
   let nativeGridReattachTimer: ReturnType<typeof setTimeout> | undefined;
-  let unlistenExit: UnlistenFn | undefined;
-  let unlistenBlock: UnlistenFn | undefined;
-  let unlistenCwd: UnlistenFn | undefined;
-  let unlistenAliases: UnlistenFn | undefined;
+  // Shared dispatcher subscriptions (one Tauri listener per event name).
+  let unlistenExit: PaneSubscription | undefined;
+  let unlistenBlock: PaneSubscription | undefined;
+  let unlistenCwd: PaneSubscription | undefined;
+  let unlistenAliases: (() => void) | undefined;
   const encoder = new TextEncoder();
   // Markers indexed by an opaque id we hand to Tabs. The id is sequential and
   // stable for the lifetime of the session; the underlying IMarker tracks the
@@ -230,6 +271,63 @@ export default function Terminal(props: TerminalProps) {
     };
     if (forward) searchAddon.findNext(q, opts);
     else searchAddon.findPrevious(q, opts);
+  };
+
+  /** Open an OSC 8 target: http(s)/mailto through the opener, file:// only
+   *  when local (revealed in the file manager, which the default opener
+   *  permissions allow). Anything else is ignored. */
+  const openOscLink = (uri: string) => {
+    let u: URL;
+    try {
+      u = new URL(uri);
+    } catch {
+      return;
+    }
+    if (["http:", "https:", "mailto:"].includes(u.protocol)) {
+      openUrl(uri).catch(console.error);
+    } else if (
+      u.protocol === "file:" &&
+      (u.hostname === "" || u.hostname === "localhost")
+    ) {
+      const path = decodeURIComponent(u.pathname).replace(/^\/([A-Za-z]:)/, "$1");
+      revealItemInDir(path).catch(console.error);
+    }
+  };
+
+  /** Quick select: label the URLs / paths / hashes / IPs / e-mails of the
+   *  viewport; a label copies, Shift+label types the text at the prompt. */
+  const startHints = () => {
+    if (!term || !containerRef) return;
+    const screen = containerRef.querySelector(".xterm-screen");
+    if (!screen) return;
+    const buf = term.buffer.active;
+    const matches = scanBuffer(buf, term.cols, buf.viewportY, term.rows).map(
+      (m) => ({ ...m, row: m.row - buf.viewportY })
+    );
+    if (!matches.length) {
+      props.onToast?.(t("quickSelect.none"));
+      return;
+    }
+    const r = screen.getBoundingClientRect();
+    startQuickSelect({
+      matches,
+      originX: r.left,
+      originY: r.top,
+      cellW: r.width / term.cols,
+      cellH: r.height / term.rows,
+      onCopy: (text) => {
+        void copyText(text);
+        props.onToast?.(t("quickSelect.copied", { text }));
+      },
+      onInsert: (text) => {
+        if (ptyId === undefined) return;
+        invoke("pty_write", {
+          id: ptyId,
+          dataB64: bytesToB64(encoder.encode(text)),
+        }).catch(console.error);
+      },
+      onDone: () => term?.focus(),
+    });
   };
 
   const openSearchBar = () => {
@@ -325,6 +423,18 @@ export default function Terminal(props: TerminalProps) {
       scrollback: props.appearance.scrollback,
       // Disable smooth scrolling — it's a noticeable lag tax on WebKit2GTK.
       smoothScrollDuration: 0,
+      lineHeight: props.appearance.lineHeight,
+      letterSpacing: props.appearance.letterSpacing,
+      fontWeight: props.appearance.fontWeight,
+      fontWeightBold: props.appearance.fontWeightBold,
+      drawBoldTextInBrightColors: props.appearance.boldIsBright,
+      // OSC 8 hyperlinks (ls --hyperlink, gcc, ...): same Ctrl/Cmd+click
+      // gesture as the URL links below.
+      linkHandler: {
+        activate: (event, text) => {
+          if (event.ctrlKey || event.metaKey) openOscLink(text);
+        },
+      },
       theme: toXtermTheme(props.appearance.theme),
     });
     fit = new FitAddon();
@@ -371,90 +481,101 @@ export default function Terminal(props: TerminalProps) {
       }
     }
 
-    // xterm coalesces redraws behind a requestAnimationFrame (RenderDebouncer):
-    // a keystroke echo parsed at time T is drawn at the next rAF (~+8ms avg)
-    // and WebKit composites the canvas one frame later (~+8ms) — two frame
-    // quantizations on every echo. Measured pty-write→paint: 31ms median on
-    // the release build vs 1.1ms for gnome-terminal on the same machine. An
-    // interactive echo is a tiny redraw, so draw it synchronously as soon as
-    // its chunk is parsed and let the already-scheduled rAF no-op. Under flood
-    // (builds, `yes`) keep the rAF batching: if we sync-rendered <8ms ago,
-    // fall through to the pending frame instead of redrawing per chunk.
-    // Kill-switch: `localStorage.setItem("lume.noSyncRender","1")` + reload.
-    {
-      const deb = (
-        term as unknown as {
-          _core?: {
-            _renderService?: {
-              _renderDebouncer?: {
-                _animationFrame?: number;
-                _innerRefresh: () => void;
+    // With the native grid (Linux) xterm is only the input/selection model:
+    // its screen is hidden, so neither the WebGL renderer nor the forced
+    // synchronous render are worth their cost. They are installed up front
+    // when the web renderer paints, or lazily if the native attach fails
+    // (xterm then becomes the painter again).
+    let painterInstalled = false;
+    const installXtermPainter = () => {
+      if (painterInstalled || disposed || !term) return;
+      painterInstalled = true;
+      // xterm coalesces redraws behind a requestAnimationFrame (RenderDebouncer):
+      // a keystroke echo parsed at time T is drawn at the next rAF (~+8ms avg)
+      // and WebKit composites the canvas one frame later (~+8ms) — two frame
+      // quantizations on every echo. Measured pty-write→paint: 31ms median on
+      // the release build vs 1.1ms for gnome-terminal on the same machine. An
+      // interactive echo is a tiny redraw, so draw it synchronously as soon as
+      // its chunk is parsed and let the already-scheduled rAF no-op. Under flood
+      // (builds, `yes`) keep the rAF batching: if we sync-rendered <8ms ago,
+      // fall through to the pending frame instead of redrawing per chunk.
+      // Kill-switch: `localStorage.setItem("lume.noSyncRender","1")` + reload.
+      {
+        const deb = (
+          term as unknown as {
+            _core?: {
+              _renderService?: {
+                _renderDebouncer?: {
+                  _animationFrame?: number;
+                  _innerRefresh: () => void;
+                };
               };
             };
-          };
+          }
+        )._core?._renderService?._renderDebouncer;
+        const syncRenderOff = (() => {
+          try {
+            return localStorage.getItem("lume.noSyncRender") === "1";
+          } catch {
+            return false;
+          }
+        })();
+        if (deb?._innerRefresh && !syncRenderOff) {
+          let lastSyncRender = 0;
+          const flushSub = term.onWriteParsed(() => {
+            // No pending frame means the parse dirtied no rows — nothing to do.
+            // (Also the steady state for hidden panes: their render service is
+            // paused, so nothing schedules frames until the pane is shown.)
+            if (deb._animationFrame === undefined) return;
+            const now = performance.now();
+            if (now - lastSyncRender < 8) return;
+            lastSyncRender = now;
+            cancelAnimationFrame(deb._animationFrame);
+            deb._animationFrame = undefined;
+            deb._innerRefresh();
+          });
+          addCleanup(() => flushSub.dispose());
         }
-      )._core?._renderService?._renderDebouncer;
-      const syncRenderOff = (() => {
+      }
+      // The WebGL renderer is fast but has glyph-rendering gaps (some Nerd Font /
+      // icon glyphs render as tofu where the DOM renderer would fall back fine).
+      // Allow disabling it: `localStorage.setItem("lume.noWebgl","1")` + reload.
+      const useWebgl = (() => {
         try {
-          return localStorage.getItem("lume.noSyncRender") === "1";
+          return localStorage.getItem("lume.noWebgl") !== "1";
         } catch {
-          return false;
+          return true;
         }
       })();
-      if (deb?._innerRefresh && !syncRenderOff) {
-        let lastSyncRender = 0;
-        const flushSub = term.onWriteParsed(() => {
-          // No pending frame means the parse dirtied no rows — nothing to do.
-          // (Also the steady state for hidden panes: their render service is
-          // paused, so nothing schedules frames until the pane is shown.)
-          if (deb._animationFrame === undefined) return;
-          const now = performance.now();
-          if (now - lastSyncRender < 8) return;
-          lastSyncRender = now;
-          cancelAnimationFrame(deb._animationFrame);
-          deb._animationFrame = undefined;
-          deb._innerRefresh();
+      if (useWebgl) {
+        // Context losses happen (GPU reset, VRAM pressure, suspend/resume —
+        // common with DisplayLink); without a retry the terminal silently runs
+        // on the much slower DOM renderer until an app restart.
+        let webglRetries = 0;
+        let webglRetryTimer: ReturnType<typeof setTimeout> | undefined;
+        const loadWebgl = () => {
+          if (disposed || !term) return;
+          try {
+            const webgl = new WebglAddon();
+            webgl.onContextLoss(() => {
+              console.warn("[lume] WebGL context lost, disposing addon");
+              webgl.dispose();
+              if (webglRetries++ < 3) {
+                webglRetryTimer = setTimeout(loadWebgl, 2000 * webglRetries);
+              }
+            });
+            term!.loadAddon(webgl);
+          } catch (e) {
+            console.warn("[lume] WebGL addon failed, falling back to DOM renderer", e);
+          }
+        };
+        loadWebgl();
+        addCleanup(() => {
+          if (webglRetryTimer) clearTimeout(webglRetryTimer);
         });
-        addCleanup(() => flushSub.dispose());
       }
-    }
-    // The WebGL renderer is fast but has glyph-rendering gaps (some Nerd Font /
-    // icon glyphs render as tofu where the DOM renderer would fall back fine).
-    // Allow disabling it: `localStorage.setItem("lume.noWebgl","1")` + reload.
-    const useWebgl = (() => {
-      try {
-        return localStorage.getItem("lume.noWebgl") !== "1";
-      } catch {
-        return true;
-      }
-    })();
-    if (useWebgl) {
-      // Context losses happen (GPU reset, VRAM pressure, suspend/resume —
-      // common with DisplayLink); without a retry the terminal silently runs
-      // on the much slower DOM renderer until an app restart.
-      let webglRetries = 0;
-      let webglRetryTimer: ReturnType<typeof setTimeout> | undefined;
-      const loadWebgl = () => {
-        if (disposed || !term) return;
-        try {
-          const webgl = new WebglAddon();
-          webgl.onContextLoss(() => {
-            console.warn("[lume] WebGL context lost, disposing addon");
-            webgl.dispose();
-            if (webglRetries++ < 3) {
-              webglRetryTimer = setTimeout(loadWebgl, 2000 * webglRetries);
-            }
-          });
-          term!.loadAddon(webgl);
-        } catch (e) {
-          console.warn("[lume] WebGL addon failed, falling back to DOM renderer", e);
-        }
-      };
-      loadWebgl();
-      addCleanup(() => {
-        if (webglRetryTimer) clearTimeout(webglRetryTimer);
-      });
-    }
+    };
+    if (!NATIVE_GRID) installXtermPainter();
 
     // Clickable links: Ctrl/Cmd+click opens URLs externally (via the OS), like
     // VS Code's terminal — a plain click stays available for text selection.
@@ -692,7 +813,7 @@ export default function Terminal(props: TerminalProps) {
         )
       );
       const req = ++acReqSeq;
-      pathSuggestions(input, currentCwd)
+      cachedPathSuggestions(input, currentCwd)
         .then((paths) => {
           if (req !== acReqSeq || dismissedInput === input) return;
           const latest = readInput();
@@ -710,6 +831,51 @@ export default function Terminal(props: TerminalProps) {
         })
         .catch(() => {});
     };
+
+    // fs_complete hits the disk through IPC: coalesce keystroke bursts
+    // (50 ms debounce) and remember recent answers per (cwd, input) for a few
+    // seconds — typing then backspacing re-asks the same questions. The
+    // debounce resolves superseded calls with [] (the caller's `req` check
+    // discards them anyway).
+    const PATH_CACHE_TTL = 4000;
+    const pathCache = new Map<string, { at: number; paths: Suggestion[] }>();
+    let pathTimer: ReturnType<typeof setTimeout> | undefined;
+    let pathPending: ((v: Suggestion[]) => void) | undefined;
+    const cachedPathSuggestions = (
+      input: string,
+      cwd: string
+    ): Promise<Suggestion[]> => {
+      const key = `${cwd}\0${input}`;
+      const hit = pathCache.get(key);
+      if (hit && performance.now() - hit.at < PATH_CACHE_TTL) {
+        return Promise.resolve(hit.paths);
+      }
+      pathPending?.([]);
+      if (pathTimer) clearTimeout(pathTimer);
+      return new Promise<Suggestion[]>((resolve) => {
+        pathPending = resolve;
+        pathTimer = setTimeout(() => {
+          pathTimer = undefined;
+          pathPending = undefined;
+          pathSuggestions(input, cwd)
+            .then((paths) => {
+              const now = performance.now();
+              if (pathCache.size >= 64) {
+                for (const [k, v] of pathCache) {
+                  if (now - v.at >= PATH_CACHE_TTL) pathCache.delete(k);
+                }
+                if (pathCache.size >= 64) pathCache.clear();
+              }
+              pathCache.set(key, { at: now, paths });
+              resolve(paths);
+            })
+            .catch(() => resolve([]));
+        }, 50);
+      });
+    };
+    addCleanup(() => {
+      if (pathTimer) clearTimeout(pathTimer);
+    });
 
     const scheduleRecompute = () => {
       if (acRaf) return;
@@ -842,57 +1008,65 @@ export default function Terminal(props: TerminalProps) {
     const pendingBlocks: PtyBlock[] = [];
     const pendingCwd: { id: number; cwd: string }[] = [];
 
-    unlistenExit = await listen<PtyExit>("pty:exit", (e) => {
-      if (e.payload.id !== ptyId) return;
+    unlistenExit = await subscribePaneEvent<PtyExit>("pty:exit", (p) => {
+      if (p.id !== ptyId) return;
       term?.write("\r\n\x1b[2m[process exited]\x1b[0m\r\n");
       props.onExit?.();
     });
 
-    unlistenBlock = await listen<PtyBlock>("pty:block", (e) => {
+    unlistenBlock = await subscribePaneEvent<PtyBlock>("pty:block", (p) => {
       if (ptyId === undefined) {
-        pendingBlocks.push(e.payload);
+        pendingBlocks.push(p);
         return;
       }
-      if (e.payload.id !== ptyId) return;
+      if (p.id !== ptyId) return;
       // The command line is submitted (output starting) or a new prompt is
       // starting — either way the autocomplete anchor is no longer valid.
-      if (e.payload.kind === "outputStart" || e.payload.kind === "promptStart") {
+      if (p.kind === "outputStart" || p.kind === "promptStart") {
         anchorRow = null;
+        pathCache.clear(); // a command ran: the disk may have changed
         closeAutocomplete();
       }
-      props.onBlock?.(e.payload);
+      props.onBlock?.(p);
     });
 
-    unlistenCwd = await listen<{ id: number; cwd: string }>("pty:cwd", (e) => {
+    unlistenCwd = await subscribePaneEvent<{ id: number; cwd: string }>("pty:cwd", (p) => {
       if (ptyId === undefined) {
-        pendingCwd.push(e.payload);
+        pendingCwd.push(p);
         return;
       }
-      if (e.payload.id !== ptyId) return;
-      currentCwd = e.payload.cwd;
-      props.onCwd?.(e.payload.cwd);
+      if (p.id !== ptyId) return;
+      currentCwd = p.cwd;
+      props.onCwd?.(p.cwd);
     });
 
     // Aliases are user-global and pushed once per shell at startup; record them
     // whenever they arrive (no ptyId gate — every pane reports the same set).
-    unlistenAliases = await listen<{ id: number; items: AliasItem[] }>(
-      "pty:aliases",
-      (e) => {
-        if (e.payload.items?.length) recordAliases(e.payload.items);
-      }
-    );
+    // Module-level handler: all panes share one call per event.
+    unlistenAliases = await subscribeGlobalPaneEvent<{
+      id: number;
+      items: AliasItem[];
+    }>("pty:aliases", onAliases);
 
     // Closed while the listens above were in flight: the top-level onCleanup
     // already ran and saw nothing to release — undo what was just created.
     // (Whatever it DID see has been unlistened already; a second call is a
     // no-op.)
     if (disposed) {
-      unlistenExit?.();
-      unlistenBlock?.();
-      unlistenCwd?.();
+      unlistenExit?.dispose();
+      unlistenBlock?.dispose();
+      unlistenCwd?.dispose();
       unlistenAliases?.();
       return;
     }
+
+    // From now on each subscription only receives its own PTY's events.
+    const bindPaneEvents = () => {
+      if (ptyId === undefined) return;
+      unlistenExit?.bind(ptyId);
+      unlistenBlock?.bind(ptyId);
+      unlistenCwd?.bind(ptyId);
+    };
 
     const { cols, rows } = term;
     if (props.remoteUrl) {
@@ -905,6 +1079,7 @@ export default function Terminal(props: TerminalProps) {
           onOutput: outputChannel,
         });
         ptyId = info.id;
+        bindPaneEvents();
         props.onRemoteConnected?.(info);
         // Connection drops / reconnects / revocation, as status lines.
         const un = await listen<{ id: number; status: string }>(
@@ -931,6 +1106,7 @@ export default function Terminal(props: TerminalProps) {
         cwd: props.initialCwd ?? null,
         onOutput: outputChannel,
       });
+      bindPaneEvents();
     }
     // Closed while spawning: nobody owns this shell anymore — kill it now.
     if (disposed) {
@@ -943,6 +1119,7 @@ export default function Terminal(props: TerminalProps) {
     props.onPasteReady?.((text) => term?.paste(text));
     props.onAltScreenReady?.(() => term?.buffer.active.type === "alternate");
     props.onSearchReady?.(openSearchBar);
+    props.onQuickSelectReady?.(startHints);
 
     // Native grid renderer (Linux) — attach this pane's grid. On failure we
     // simply keep xterm visible (web fallback), nothing else changes.
@@ -988,8 +1165,12 @@ export default function Terminal(props: TerminalProps) {
       // rebuilt from it, so the native rows — and the native scrollback the
       // viewport offset indexes into — can never drift from xterm's after
       // reflow (alacritty and xterm resize/rewrap buffers differently).
+      let dumpCols = -1;
+      let dumpRows = -1;
       const gridUpdate = () => {
         let dump: string | undefined;
+        dumpCols = term?.cols ?? -1;
+        dumpRows = term?.rows ?? -1;
         try {
           dump = serialize?.serialize({
             scrollback: props.appearance.scrollback,
@@ -1062,7 +1243,14 @@ export default function Terminal(props: TerminalProps) {
           .filter((f) => f && !/^(monospace|sans-serif|serif|system-ui)$/i.test(f))
           .join(","),
         fontPx: props.appearance.fontSize,
+        lineHeight: props.appearance.lineHeight,
+        letterSpacing: props.appearance.letterSpacing,
+        fontWeight: props.appearance.fontWeight,
+        fontWeightBold: props.appearance.fontWeightBold,
+        boldIsBright: props.appearance.boldIsBright,
+        ligatures: props.appearance.ligatures,
         cursorBlink: props.appearance.cursorBlink,
+        cursorStyle: props.appearance.cursorStyle,
         // Native scrollback sized like xterm's: the mirrored viewport offset
         // must index the same history depth on both sides.
         history: props.appearance.scrollback,
@@ -1103,6 +1291,28 @@ export default function Terminal(props: TerminalProps) {
           nativeGridAttached = true;
           containerRef?.classList.add("native-grid");
           updateVisibility();
+
+          // The Rust feed fell behind the PTY broadcast and lost bytes: its
+          // model is corrupt until rebuilt, so send a full dump right away.
+          // Coalesced, and only once xterm has drained its write queue: a dump
+          // taken mid-flood lags the Rust model by more than its replay
+          // buffer and can't be reconciled (Rust then asks again).
+          let resyncTimer: ReturnType<typeof setTimeout> | undefined;
+          addCleanup(() => {
+            if (resyncTimer) clearTimeout(resyncTimer);
+          });
+          void subscribePaneEvent<{ id: number }>("grid:resync", (p) => {
+            if (p.id !== ptyId || !nativeGridAttached || resyncTimer) return;
+            resyncTimer = setTimeout(() => {
+              term?.write("", () => {
+                resyncTimer = undefined;
+                if (nativeGridAttached) gridUpdate();
+              });
+            }, 150);
+          }).then((sub) => {
+            sub.bind(ptyId!);
+            addCleanup(() => sub.dispose());
+          });
 
           // Mirror the selection into the grid (xterm keeps owning the
           // state: copy & PRIMARY behave exactly as before).
@@ -1312,14 +1522,22 @@ export default function Terminal(props: TerminalProps) {
                 syncSelectionNow();
                 syncOffset();
               };
+              // Did the terminal dims change since the last full dump?
+              const dimsChanged = () =>
+                term?.cols !== dumpCols || term?.rows !== dumpRows;
+              const needHeal = dimsChanged();
               resync();
               updateVisibility();
               // Second pass once the stream is quiet: the debounced
               // pty_resize fires around the same time as this settle, and
               // the shell's SIGWINCH prompt redraw can land right across
               // the first dump. A heal dump after the round trip closes
-              // that race for good.
-              settleTimer = setTimeout(resync, 600);
+              // that race for good. The race only exists when the dims changed
+              // (no SIGWINCH otherwise): skip the second full-scrollback dump
+              // for pure moves / unchanged dims.
+              settleTimer = setTimeout(() => {
+                if (needHeal || dimsChanged()) resync();
+              }, 600);
             }, 250);
           };
           const ro = new ResizeObserver(() => onLayoutChange());
@@ -1329,18 +1547,25 @@ export default function Terminal(props: TerminalProps) {
             if (settleTimer) clearTimeout(settleTimer);
           });
           // Safety net for position-only moves (rect size unchanged): the
-          // observer can't see them, a slow poll can.
-          nativeGridPoll = setInterval(() => {
+          // observer can't see them. Shared tick, hidden panes skipped (their
+          // reappearance is a size change the observer does report).
+          nativeGridUnwatch = watchLayout(() => {
             if (!containerRef) return;
+            if (containerRef.offsetWidth === 0 || containerRef.offsetHeight === 0)
+              return;
             const g = gridRect();
             const key = `${g.x},${g.y},${g.width},${g.height}`;
             if (key !== lastRect) {
               lastRect = key;
               onLayoutChange();
             }
-          }, 500);
+          });
         })
-        .catch((e) => console.warn("[lume] native grid attach failed", e));
+        .catch((e) => {
+          console.warn("[lume] native grid attach failed", e);
+          // xterm is the painter again: give it its fast renderers back.
+          if (!nativeGridAttached) installXtermPainter();
+        });
       // Hidden panes (other tabs) have a 0-sized rect at mount: wait for the
       // first real layout before attaching.
       const bigEnough = () => {
@@ -1525,6 +1750,9 @@ export default function Terminal(props: TerminalProps) {
     // Otherwise every key flows through untouched — including a bare Tab, so the
     // shell's own completion still works when Lume has nothing to offer.
     term.attachCustomKeyEventHandler((e) => {
+      // Already consumed by the app (Tabs.tsx shortcuts call preventDefault):
+      // xterm must not forward it to the shell.
+      if (e.defaultPrevented) return false;
       if (e.type !== "keydown") return true;
       // Ghost text is accepted with → / End (fish, zsh-autosuggestions) and
       // works whether or not the popup is open — the two surfaces never
@@ -1896,6 +2124,13 @@ export default function Terminal(props: TerminalProps) {
       cursorBlink: a.cursorBlink,
       cursorStyle: a.cursorStyle,
       scrollback: a.scrollback,
+      lineHeight: a.lineHeight,
+      letterSpacing: a.letterSpacing,
+      fontWeight: a.fontWeight,
+      fontWeightBold: a.fontWeightBold,
+      boldIsBright: a.boldIsBright,
+      // Read so the native grid re-attaches when it changes.
+      ligatures: a.ligatures,
       theme: toXtermTheme(a.theme),
     };
     if (!term) return;
@@ -1904,6 +2139,11 @@ export default function Terminal(props: TerminalProps) {
     term.options.cursorBlink = next.cursorBlink;
     term.options.cursorStyle = next.cursorStyle;
     term.options.scrollback = next.scrollback;
+    term.options.lineHeight = next.lineHeight;
+    term.options.letterSpacing = next.letterSpacing;
+    term.options.fontWeight = next.fontWeight;
+    term.options.fontWeightBold = next.fontWeightBold;
+    term.options.drawBoldTextInBrightColors = next.boldIsBright;
     term.options.theme = next.theme;
     // Font metrics changed → refit + repaint.
     requestAnimationFrame(() => {
@@ -1962,14 +2202,14 @@ export default function Terminal(props: TerminalProps) {
 
   onCleanup(() => {
     disposed = true;
-    if (nativeGridPoll) clearInterval(nativeGridPoll);
+    nativeGridUnwatch?.();
     if (nativeGridReattachTimer) clearTimeout(nativeGridReattachTimer);
     if (nativeGridAttached && ptyId !== undefined) {
       invoke("native_grid_detach", { id: ptyId }).catch(() => {});
     }
-    unlistenExit?.();
-    unlistenBlock?.();
-    unlistenCwd?.();
+    unlistenExit?.dispose();
+    unlistenBlock?.dispose();
+    unlistenCwd?.dispose();
     unlistenAliases?.();
     markers.clear();
     // The ghost is a raw DOM child: term.dispose() doesn't own it, and the

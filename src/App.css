@@ -4306,3 +4306,66 @@ select.settings-input optgroup {
   font-size: 12px;
   line-height: 1.5;
 }
+
+/* Quick select hint labels (over the pane, above the native grid). */
+.lume-hint {
+  position: fixed;
+  z-index: 600;
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--accent);
+  color: var(--bg);
+  font: 700 12px/1 var(--font-mono, monospace);
+  text-transform: uppercase;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+.lume-hint.dim {
+  opacity: 0.25;
+}
+
+/* Failed block: visible "explain the error" action under the row. */
+.block-explain-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 8px 4px;
+  padding: 3px 8px;
+  background: rgba(var(--hover-rgb), 0.06);
+  border: 1px solid var(--accent, currentColor);
+  border-radius: 4px;
+  color: var(--accent, var(--fg));
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.block-explain-error:hover {
+  background: rgba(var(--hover-rgb), 0.14);
+}
+
+.block-ai-insert-fix {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 3px 8px;
+  background: transparent;
+  border: 1px solid var(--accent, currentColor);
+  border-radius: 4px;
+  color: var(--accent, var(--fg));
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.block-ai-insert-fix:hover {
+  background: rgba(var(--hover-rgb), 0.1);
+}
+
+.block-ai-redacted {
+  margin-top: 6px;
+  color: var(--fg-dim);
+  font-size: 10px;
+  font-style: italic;
+}

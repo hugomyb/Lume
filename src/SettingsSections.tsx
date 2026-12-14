@@ -85,6 +85,17 @@ export function RemoteSection(props: SectionProps) {
         />
       </div>
       <p class="settings-note">{t("set.remote.autoTunnelNote")}</p>
+      <div class="settings-row">
+        <span class="settings-label">{t("remote.lanAccess")}</span>
+        <Toggle
+          checked={props.config.remote?.lanAccess !== false}
+          onChange={(v) => {
+            props.setConfig("remote", "lanAccess", v);
+            props.onChange();
+          }}
+        />
+      </div>
+      <p class="settings-note">{t("remote.lanAccessNote")}</p>
 
       <div class="settings-subtitle">{t("remote.devicesTitle")}</div>
       <Show

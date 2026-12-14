@@ -2,6 +2,7 @@ import { createEffect, createResource, createSignal, For, Show } from "solid-js"
 import { reconcile, type SetStoreFunction } from "solid-js/store";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import { LANGUAGES, t, tHtml } from "./i18n";
+import { createDebounced } from "./debounce";
 import {
   DEFAULT_CONFIG,
   DEFAULT_THEME,
@@ -9,6 +10,7 @@ import {
   importConfig,
   type Config,
   type CursorStyle,
+  type FontWeight,
   type Theme,
 } from "./config";
 import { customFamilies, importFontFile, listSystemFonts } from "./fonts";
@@ -114,6 +116,29 @@ const FIXED_SHORTCUTS: { keys: string; labelKey: string }[] = [
   { keys: "Ctrl + ↑/↓", labelKey: "keys.fixed.navBlocks" },
 ];
 
+/** Execution-relevant fields an imported config would change, formatted for
+ *  the confirmation dialog (empty when it touches none of them). */
+function riskyImportChanges(
+  cur: Config,
+  imp: Config
+): { label: string; value: string }[] {
+  const out: { label: string; value: string }[] = [];
+  const show = (v: string) => v || "—";
+  const prog = imp.shell?.program ?? null;
+  if (prog !== (cur.shell?.program ?? null))
+    out.push({ label: t("import.shellProgram"), value: show(prog ?? "") });
+  const sArgs = (imp.shell?.args ?? []).join(" ");
+  if (sArgs !== (cur.shell?.args ?? []).join(" "))
+    out.push({ label: t("import.shellArgs"), value: show(sArgs) });
+  const cmd = imp.ai?.customCommand ?? "";
+  if (cmd !== (cur.ai?.customCommand ?? ""))
+    out.push({ label: t("import.aiCommand"), value: show(cmd) });
+  const cArgs = (imp.ai?.customArgs ?? []).join(" ");
+  if (cArgs !== (cur.ai?.customArgs ?? []).join(" "))
+    out.push({ label: t("import.aiArgs"), value: show(cArgs) });
+  return out;
+}
+
 export default function Settings(props: Props) {
   const [section, setSection] = createSignal<Section>("appearance");
   const [ansiOpen, setAnsiOpen] = createSignal(false);
@@ -180,7 +205,9 @@ export default function Settings(props: Props) {
       ? ai.customCommand.trim()
       : "claude";
   };
-  const [aiDetected, { refetch: recheckAi }] = createResource(aiCommand, (cmd) =>
+  // Debounced: the custom command is a text field, don't probe per keystroke.
+  const probedAiCommand = createDebounced(aiCommand, 500);
+  const [aiDetected, { refetch: recheckAi }] = createResource(probedAiCommand, (cmd) =>
     cmd ? aiProbe(cmd) : Promise.resolve(null)
   );
   // API providers are "configured" once their key (+ url/model for generic) is set.
@@ -262,14 +289,28 @@ export default function Settings(props: Props) {
       const path = Array.isArray(picked) ? picked[0] : picked;
       if (!path) return;
       const imported = await importConfig(path);
-      props.setConfig(reconcile(imported));
-      props.onChange();
-      setBackupMsg(t("general.imported"));
+      // An imported file can swap in commands Lume will later execute (shell,
+      // custom AI CLI): never apply those silently.
+      const risky = riskyImportChanges(props.config, imported);
+      if (risky.length > 0) {
+        setPendingImport({ config: imported, changes: risky });
+        return;
+      }
+      applyImport(imported);
     } catch (e) {
       console.error("import", e);
       setBackupMsg(t("general.importFailed"));
     }
   };
+  const applyImport = (imported: Config) => {
+    props.setConfig(reconcile(imported));
+    props.onChange();
+    setBackupMsg(t("general.imported"));
+  };
+  const [pendingImport, setPendingImport] = createSignal<{
+    config: Config;
+    changes: { label: string; value: string }[];
+  } | null>(null);
 
   const resetAppearance = () => {
     props.setConfig("appearance", {
@@ -315,6 +356,51 @@ export default function Settings(props: Props) {
 
   return (
     <Show when={props.open()}>
+      <Show when={pendingImport()}>
+        {(p) => (
+          <div
+            class="palette-overlay"
+            style={{ "z-index": 400 }}
+            onClick={() => setPendingImport(null)}
+          >
+            <div class="palette confirm-dialog" onClick={(e) => e.stopPropagation()}>
+              <div class="confirm-head">
+                <span class="confirm-title">{t("import.confirmTitle")}</span>
+              </div>
+              <div class="confirm-body">
+                <p class="confirm-text">{t("import.confirmBody")}</p>
+                <ul class="confirm-cmds">
+                  <For each={p().changes}>
+                    {(c) => (
+                      <li class="confirm-cmd">
+                        {c.label}: <code>{c.value}</code>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+              <div class="palette-footer">
+                <span />
+                <div class="palette-actions">
+                  <button class="palette-btn ghost" onClick={() => setPendingImport(null)}>
+                    {t("import.cancel")}
+                  </button>
+                  <button
+                    class="palette-btn primary"
+                    onClick={() => {
+                      const c = p().config;
+                      setPendingImport(null);
+                      applyImport(c);
+                    }}
+                  >
+                    {t("import.apply")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Show>
       <div class="settings-overlay" onClick={() => props.onClose()}>
         <div class="settings-panel" onClick={(e) => e.stopPropagation()}>
           <div class="settings-sidebar">
@@ -545,6 +631,91 @@ export default function Settings(props: Props) {
                     }
                   />
                 </label>
+
+                <label class="settings-row">
+                  <span class="settings-label">{t("appearance.lineHeight")}</span>
+                  <input
+                    class="settings-input narrow"
+                    type="number"
+                    min="1"
+                    max="2"
+                    step="0.05"
+                    value={a().lineHeight}
+                    onInput={(e) =>
+                      setAppearance(
+                        "lineHeight",
+                        Math.max(1, Math.min(2, Number(e.currentTarget.value) || 1))
+                      )
+                    }
+                  />
+                </label>
+
+                <label class="settings-row">
+                  <span class="settings-label">{t("appearance.letterSpacing")}</span>
+                  <input
+                    class="settings-input narrow"
+                    type="number"
+                    min="-2"
+                    max="10"
+                    step="1"
+                    value={a().letterSpacing}
+                    onInput={(e) =>
+                      setAppearance(
+                        "letterSpacing",
+                        Math.max(-2, Math.min(10, Number(e.currentTarget.value) || 0))
+                      )
+                    }
+                  />
+                </label>
+
+                <label class="settings-row">
+                  <span class="settings-label">{t("appearance.fontWeight")}</span>
+                  <select
+                    class="settings-input narrow"
+                    value={a().fontWeight}
+                    onChange={(e) =>
+                      setAppearance("fontWeight", e.currentTarget.value as FontWeight)
+                    }
+                  >
+                    <option value="normal">{t("weight.normal")}</option>
+                    <option value="500">{t("weight.medium")}</option>
+                    <option value="600">{t("weight.semibold")}</option>
+                    <option value="bold">{t("weight.bold")}</option>
+                  </select>
+                </label>
+
+                <label class="settings-row">
+                  <span class="settings-label">{t("appearance.fontWeightBold")}</span>
+                  <select
+                    class="settings-input narrow"
+                    value={a().fontWeightBold}
+                    onChange={(e) =>
+                      setAppearance("fontWeightBold", e.currentTarget.value as FontWeight)
+                    }
+                  >
+                    <option value="normal">{t("weight.normal")}</option>
+                    <option value="500">{t("weight.medium")}</option>
+                    <option value="600">{t("weight.semibold")}</option>
+                    <option value="bold">{t("weight.bold")}</option>
+                  </select>
+                </label>
+
+                <div class="settings-row">
+                  <span class="settings-label">{t("appearance.boldIsBright")}</span>
+                  <Toggle
+                    checked={a().boldIsBright}
+                    onChange={(v) => setAppearance("boldIsBright", v)}
+                  />
+                </div>
+
+                <div class="settings-row">
+                  <span class="settings-label">{t("appearance.ligatures")}</span>
+                  <Toggle
+                    checked={a().ligatures}
+                    onChange={(v) => setAppearance("ligatures", v)}
+                  />
+                </div>
+                <p class="settings-note">{t("appearance.ligaturesNote")}</p>
 
                 <div class="settings-subtitle">
                   {t("appearance.theme")}
@@ -975,6 +1146,24 @@ export default function Settings(props: Props) {
                 </Show>
 
                 <p class="settings-note" innerHTML={t("ai.keysNote")} />
+
+                <div class="settings-row">
+                  <span class="settings-label">{t("ai.redactSecrets")}</span>
+                  <Toggle
+                    checked={props.config.ai.redactSecrets !== false}
+                    onChange={(v) => setAi("redactSecrets", v)}
+                  />
+                </div>
+                <p class="settings-note" innerHTML={t("ai.redactNote")} />
+
+                <div class="settings-row">
+                  <span class="settings-label">{t("ai.autoExplain")}</span>
+                  <Toggle
+                    checked={props.config.ai.autoExplainFailures === true}
+                    onChange={(v) => setAi("autoExplainFailures", v)}
+                  />
+                </div>
+                <p class="settings-note" innerHTML={t("ai.autoExplainNote")} />
               </div>
             </Show>
 

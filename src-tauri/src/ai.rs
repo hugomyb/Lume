@@ -1,11 +1,12 @@
-use std::collections::HashMap;
-use std::io::{BufRead, Read};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 
 use parking_lot::Mutex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -13,6 +14,9 @@ use crate::config::{AiConfig, Config};
 use crate::pty::{pty_cwd, PtyManager};
 
 const MAX_OUTPUT_CHARS: usize = 8000;
+/// Prompts passed through argv stay below this (Linux caps one argument at
+/// 128 KB, and the whole argv+env at a fraction of the stack limit).
+const MAX_ARGV_PROMPT_BYTES: usize = 100 * 1024;
 
 #[derive(Default)]
 pub struct AiManager {
@@ -21,6 +25,9 @@ pub struct AiManager {
     children: Mutex<HashMap<u64, std::process::Child>>,
     /// Cancellation flags for in-flight API (HTTP streaming) requests.
     api_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// CLI requests killed by `ai_cancel`: the reader thread still owns the
+    /// reaping (`wait`) and must stay silent instead of reporting success.
+    cancelled: Mutex<HashSet<u64>>,
 }
 
 impl AiManager {
@@ -159,8 +166,10 @@ fn parse_plan_windows(text: &str) -> Vec<PlanWindow> {
 /// UI show a live "detected / not found" badge for the selected provider
 /// without waiting for the config to be saved.
 #[tauri::command]
-pub fn ai_probe(command: String) -> bool {
-    which_command(&command).is_some()
+pub async fn ai_probe(command: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || which_command(&command).is_some())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The model the provider would use by default (so the Settings UI can show it
@@ -260,6 +269,9 @@ struct ResolvedProvider {
     /// stdout is newline-delimited JSON events rather than plain text. Only
     /// the Claude CLI speaks it, and only that mode reports consumption.
     stream_json: bool,
+    /// The CLI reads the prompt from stdin: keeps it out of argv, whose size
+    /// is capped by the OS (E2BIG past ~128 KB on Linux).
+    stdin_prompt: bool,
 }
 
 fn resolve_provider(cfg: &AiConfig) -> ResolvedProvider {
@@ -273,13 +285,15 @@ fn resolve_provider(cfg: &AiConfig) -> ResolvedProvider {
                 args.push(cfg.codex_model.trim().to_string());
             }
             args.push("--skip-git-repo-check".to_string());
-            args.push("{prompt}".to_string());
+            // `-` makes `codex exec` read the instructions from stdin.
+            args.push("-".to_string());
             ResolvedProvider {
                 command: "codex".to_string(),
                 args,
                 key_env: Some("OPENAI_API_KEY".to_string()),
                 api_key: cfg.codex_api_key.clone(),
                 stream_json: false,
+                stdin_prompt: true,
             }
         }
         "custom" => ResolvedProvider {
@@ -296,6 +310,7 @@ fn resolve_provider(cfg: &AiConfig) -> ResolvedProvider {
             },
             api_key: cfg.custom_api_key.clone(),
             stream_json: false,
+            stdin_prompt: false,
         },
         // "claude" and anything unrecognized fall back to the Claude CLI.
         _ => {
@@ -311,14 +326,15 @@ fn resolve_provider(cfg: &AiConfig) -> ResolvedProvider {
             args.push("stream-json".to_string());
             args.push("--verbose".to_string());
             args.push("--include-partial-messages".to_string());
+            // `-p` without a positional prompt reads it from stdin.
             args.push("-p".to_string());
-            args.push("{prompt}".to_string());
             ResolvedProvider {
                 command: "claude".to_string(),
                 args,
                 key_env: None,
                 api_key: String::new(),
                 stream_json: true,
+                stdin_prompt: true,
             }
         }
     }
@@ -382,6 +398,14 @@ struct AiChunkEvent {
 #[serde(rename_all = "camelCase")]
 struct AiDoneEvent {
     request_id: u64,
+}
+
+/// Number of secrets masked in the prompt of `request_id`.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AiRedactedEvent {
+    request_id: u64,
+    count: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -546,6 +570,51 @@ fn build_prompt_with_context(
     p
 }
 
+/// "Explain this failure" mode: cause from the command, exit code and the END
+/// of the output (that's where errors land), then ONE corrected command.
+fn build_failure_prompt(
+    command: &str,
+    output: &str,
+    exit_code: i32,
+    language: &str,
+    ctx: &BlockContext,
+) -> String {
+    let mut p = String::new();
+    p.push_str("A terminal command failed.\n\n");
+    if let Some(cwd) = &ctx.cwd {
+        p.push_str(&format!("Working directory: {cwd}\n"));
+    }
+    if let Some(branch) = &ctx.branch {
+        p.push_str(&format!("Git branch: {branch}\n"));
+    }
+    p.push_str("Command:\n```\n");
+    p.push_str(command.trim());
+    p.push_str("\n```\n\n");
+    p.push_str(&format!("Exit code: {exit_code}\n\n"));
+    if !output.trim().is_empty() {
+        let chars: Vec<char> = output.chars().collect();
+        let start = chars.len().saturating_sub(MAX_OUTPUT_CHARS);
+        let tail: String = chars[start..].iter().collect();
+        p.push_str("End of the output:\n```\n");
+        if start > 0 {
+            p.push_str("[…]\n");
+        }
+        p.push_str(&tail);
+        p.push_str("\n```\n\n");
+    }
+    p.push_str(
+        "Explain the most likely cause of the failure in 2-3 sentences, based on the command, \
+         the exit code and the end of the output. Then propose exactly ONE corrected command \
+         in a single ```sh code block (one command, no placeholders when the output gives \
+         the real value).",
+    );
+    p.push_str(&format!(
+        " Answer in {}, with no preamble — get straight to the point.",
+        language_name(language)
+    ));
+    p
+}
+
 fn build_generate_prompt(query: &str, cwd: Option<&str>, listing: Option<&str>) -> String {
     let mut p = String::new();
     p.push_str("Generate a SINGLE shell command for this request.\n\n");
@@ -585,6 +654,33 @@ fn build_generate_prompt(query: &str, cwd: Option<&str>, listing: Option<&str>) 
     p
 }
 
+/// Shorten `prompt` to at most `max` bytes by dropping the oldest part of the
+/// conversation: the preamble (up to the first `---` rule) and the newest
+/// content are kept, the middle goes.
+fn truncate_for_argv(prompt: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if prompt.len() <= max {
+        return std::borrow::Cow::Borrowed(prompt);
+    }
+    const MARK: &str = "\n[…earlier conversation truncated]\n";
+    let head_end = prompt
+        .find("---\n")
+        .map(|i| i + 4)
+        .filter(|&i| i <= 2048)
+        .unwrap_or(0);
+    let tail_len = max.saturating_sub(head_end + MARK.len());
+    let mut tail_start = prompt.len() - tail_len;
+    while !prompt.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail_start = tail_start.max(head_end);
+    std::borrow::Cow::Owned(format!(
+        "{}{}{}",
+        &prompt[..head_end],
+        MARK,
+        &prompt[tail_start..]
+    ))
+}
+
 /// Best-effort listing of a directory's top-level entries (dirs + files,
 /// hidden entries skipped, limited to ~30). Used to give the model context
 /// for "génère une commande qui touche ces fichiers".
@@ -597,11 +693,7 @@ fn sample_directory(path: &str) -> Option<String> {
         if name.starts_with('.') {
             continue;
         }
-        let is_dir = entry
-            .file_type()
-            .ok()
-            .map(|t| t.is_dir())
-            .unwrap_or(false);
+        let is_dir = entry.file_type().ok().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
             dirs.push(format!("{}/", name));
         } else {
@@ -632,6 +724,7 @@ fn sample_directory(path: &str) -> Option<String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn ai_explain_block(
     app: AppHandle,
     state: State<'_, Arc<AiManager>>,
@@ -640,18 +733,19 @@ pub fn ai_explain_block(
     output: Option<String>,
     exit_code: i32,
     context: Option<BlockContext>,
+    mode: Option<String>,
 ) -> Result<u64, String> {
     let (ai, language) = {
         let cfg = config.lock();
         (cfg.ai.clone(), cfg.language.clone())
     };
-    let prompt = build_prompt_with_context(
-        &command,
-        output.as_deref().unwrap_or(""),
-        exit_code,
-        &language,
-        &context.unwrap_or_default(),
-    );
+    let context = context.unwrap_or_default();
+    let output = output.as_deref().unwrap_or("");
+    let prompt = if mode.as_deref() == Some("failure") && exit_code != 0 {
+        build_failure_prompt(&command, output, exit_code, &language, &context)
+    } else {
+        build_prompt_with_context(&command, output, exit_code, &language, &context)
+    };
     dispatch(app, state, ai, prompt)
 }
 
@@ -718,6 +812,169 @@ pub fn ai_generate_command(
     dispatch(app, state, ai, prompt)
 }
 
+// --- Secret redaction -------------------------------------------------------
+
+const REDACTED: &str = "[REDACTED]";
+
+/// Whole-match patterns: the secret has a recognisable shape of its own.
+static TOKEN_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+        r"\bgh[pousr]_[A-Za-z0-9]{20,}",
+        r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+        r"\bglpat-[A-Za-z0-9_\-]{20,}",
+        r"\bxox[baprs]-[A-Za-z0-9\-]{10,}",
+        // Covers sk-, sk-proj- and sk-ant-.
+        r"\bsk-[A-Za-z0-9_\-]{20,}",
+        r"\bAIza[0-9A-Za-z_\-]{35}",
+        r"\b[sr]k_live_[0-9A-Za-z]{16,}",
+        r"\beyJ[A-Za-z0-9_\-]{5,}\.eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]*",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).expect("static redaction regex"))
+    .collect()
+});
+
+static PEM_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+        .expect("static redaction regex")
+});
+
+/// A block cut short by output truncation: no END marker, mask to the end.
+static PEM_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*").expect("static redaction regex")
+});
+
+static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(authorization[ \t]*[:=][ \t]*["']?(?:bearer|basic)[ \t]+)([^\s"']+)"#)
+        .expect("static redaction regex")
+});
+
+static URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@'"]+:)([^\s@/'"]+)@"#)
+        .expect("static redaction regex")
+});
+
+/// `KEY=VALUE`, `KEY: VALUE`, `"key": "value"`, `export KEY=VALUE`. The key
+/// is any identifier containing a sensitive word (checked again in
+/// `is_sensitive_key`); the value is quoted or a bare word.
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)([A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|auth|credential|session)[A-Za-z0-9_.\-]*["']?[ \t]*[:=][ \t]*)(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"',;&|\\)]+))"#,
+    )
+    .expect("static redaction regex")
+});
+
+const MIN_SECRET_LEN: usize = 6;
+
+/// "author", "authority", "authentic…" are not credentials; "authorization"
+/// and plain "auth" are.
+fn is_sensitive_key(key: &str) -> bool {
+    let lc = key.to_lowercase();
+    const TERMS: [&str; 10] = [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "session",
+        "api_key",
+        "apikey",
+        "api-key",
+    ];
+    if TERMS.iter().any(|t| lc.contains(t))
+        || lc.contains("access_key")
+        || lc.contains("accesskey")
+        || lc.contains("access-key")
+        || lc.contains("private_key")
+        || lc.contains("privatekey")
+        || lc.contains("private-key")
+    {
+        return true;
+    }
+    lc.match_indices("auth").any(|(i, _)| {
+        let rest = &lc[i..];
+        !(rest.starts_with("authentic")
+            || (rest.starts_with("author") && !rest.starts_with("authoriz")))
+    })
+}
+
+fn is_secret_value(v: &str) -> bool {
+    let lc = v.to_lowercase();
+    v.chars().count() >= MIN_SECRET_LEN
+        && !v.starts_with('$')
+        && !v.contains(REDACTED)
+        && lc != "bearer"
+        && lc != "basic"
+}
+
+/// Mask secrets in `text` before it leaves for a provider. Returns the
+/// masked text and the number of secrets replaced. A secret with a key name
+/// keeps the name (`PASSWORD=[REDACTED]`). Bare git hashes and UUIDs are left
+/// alone: only a key name or a known token prefix triggers masking.
+pub fn redact_secrets(text: &str) -> (String, usize) {
+    let mut count = 0usize;
+    let mut out = text.to_string();
+
+    for re in [&*PEM_BLOCK, &*PEM_OPEN] {
+        let n = re.find_iter(&out).count();
+        if n > 0 {
+            out = re.replace_all(&out, REDACTED).into_owned();
+            count += n;
+        }
+    }
+    out = AUTH_HEADER
+        .replace_all(&out, |c: &regex::Captures| {
+            if is_secret_value(&c[2]) {
+                count += 1;
+                format!("{}{REDACTED}", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned();
+    out = URL_CREDENTIALS
+        .replace_all(&out, |c: &regex::Captures| {
+            if is_secret_value(&c[2]) {
+                count += 1;
+                format!("{}{REDACTED}@", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned();
+    // Keyed assignments before the bare token shapes, so the key name stays.
+    out = ASSIGNMENT
+        .replace_all(&out, |c: &regex::Captures| {
+            let prefix = &c[1];
+            let key = prefix.trim_end_matches(|ch: char| {
+                ch == ':' || ch == '=' || ch == '"' || ch == '\'' || ch == ' ' || ch == '\t'
+            });
+            let (val, quote) = match (c.get(2), c.get(3), c.get(4)) {
+                (Some(m), _, _) => (m.as_str(), "\""),
+                (_, Some(m), _) => (m.as_str(), "'"),
+                (_, _, Some(m)) => (m.as_str(), ""),
+                _ => ("", ""),
+            };
+            if is_sensitive_key(key) && is_secret_value(val) {
+                count += 1;
+                format!("{prefix}{quote}{REDACTED}{quote}")
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned();
+    for re in TOKEN_PATTERNS.iter() {
+        let n = re.find_iter(&out).count();
+        if n > 0 {
+            out = re.replace_all(&out, REDACTED).into_owned();
+            count += n;
+        }
+    }
+    (out, count)
+}
+
 /// Route a built prompt to the active provider's transport (CLI or HTTP API).
 fn dispatch(
     app: AppHandle,
@@ -725,11 +982,28 @@ fn dispatch(
     ai: AiConfig,
     prompt: String,
 ) -> Result<u64, String> {
-    if is_api_provider(&ai.provider) {
-        api_request(app, state, resolve_api(&ai), prompt)
+    // Single entry point of every provider call (block explanation, context,
+    // chat, command generation): masking here leaves no path out.
+    let (prompt, redacted) = if ai.redact_secrets {
+        redact_secrets(&prompt)
     } else {
-        spawn_request(app, state, resolve_provider(&ai), prompt)
+        (prompt, 0)
+    };
+    let request_id = if is_api_provider(&ai.provider) {
+        api_request(app.clone(), state, resolve_api(&ai), prompt)?
+    } else {
+        spawn_request(app.clone(), state, resolve_provider(&ai), prompt)?
+    };
+    if redacted > 0 {
+        let _ = app.emit(
+            "ai:redacted",
+            AiRedactedEvent {
+                request_id,
+                count: redacted,
+            },
+        );
     }
+    Ok(request_id)
 }
 
 /// Errors that reach the UI travel as i18n keys, never as sentences: only the
@@ -757,26 +1031,36 @@ fn spawn_request(
     let bin_path =
         which_command(&provider.command).ok_or_else(|| err_arg("notInPath", &provider.command))?;
 
-    // Substitute the {prompt} token; if no arg carries it, append the prompt.
+    // Stdin providers get the prompt on stdin; the others get it in argv
+    // (`{prompt}` token, or appended), shortened to stay under the OS limit.
     let mut final_args: Vec<String> = Vec::new();
-    let mut replaced = false;
-    for a in &provider.args {
-        if a.contains("{prompt}") {
-            final_args.push(a.replace("{prompt}", &prompt));
-            replaced = true;
-        } else {
-            final_args.push(a.clone());
+    if provider.stdin_prompt {
+        final_args.extend(provider.args.iter().cloned());
+    } else {
+        let argv_prompt = truncate_for_argv(&prompt, MAX_ARGV_PROMPT_BYTES);
+        let mut replaced = false;
+        for a in &provider.args {
+            if a.contains("{prompt}") {
+                final_args.push(a.replace("{prompt}", &argv_prompt));
+                replaced = true;
+            } else {
+                final_args.push(a.clone());
+            }
         }
-    }
-    if !replaced {
-        final_args.push(prompt.clone());
+        if !replaced {
+            final_args.push(argv_prompt.into_owned());
+        }
     }
 
     let request_id = state.next_id.fetch_add(1, Ordering::Relaxed);
 
     let mut cmd = Command::new(&bin_path);
     cmd.args(&final_args)
-        .stdin(Stdio::null())
+        .stdin(if provider.stdin_prompt {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Clean the AppImage pollution and hand the CLI the user's real PATH so it
@@ -800,7 +1084,34 @@ fn spawn_request(
         .stdout
         .take()
         .ok_or_else(|| "stdout pipe missing".to_string())?;
-    let stderr = child.stderr.take();
+    // Drain stderr from the start: if the CLI fills the pipe (~64 KB) while we
+    // only read stdout, it blocks on write and never finishes.
+    let stderr_reader = child.stderr.take().map(|mut s| {
+        thread::spawn(move || {
+            const KEEP: usize = 256 * 1024;
+            let mut kept: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if kept.len() < KEEP {
+                    kept.extend_from_slice(&buf[..n.min(KEEP - kept.len())]);
+                }
+            }
+            String::from_utf8_lossy(&kept).trim().to_string()
+        })
+    });
+
+    // Feed the prompt from its own thread so a large prompt can't deadlock
+    // against the CLI's output; dropping stdin sends EOF.
+    if provider.stdin_prompt {
+        if let Some(mut stdin) = child.stdin.take() {
+            thread::spawn(move || {
+                let _ = stdin.write_all(prompt.as_bytes());
+            });
+        }
+    }
 
     state.children.lock().insert(request_id, child);
 
@@ -809,24 +1120,20 @@ fn spawn_request(
         let manager = state.inner().clone();
         thread::spawn(move || {
             stream_stdout(app.clone(), request_id, stdout, stream_json);
-            // Wait for the child to fully exit, then signal completion or error.
+            // Wait for the child to fully exit (this also reaps a child that
+            // `ai_cancel` killed), then signal completion or error.
             let mut child_opt = manager.children.lock().remove(&request_id);
-            let (success, stderr_text) = match child_opt.as_mut() {
-                Some(c) => {
-                    let status = c.wait().ok();
-                    let stderr_text = stderr
-                        .map(|mut s| {
-                            let mut buf = Vec::new();
-                            let _ = s.read_to_end(&mut buf);
-                            String::from_utf8_lossy(&buf).trim().to_string()
-                        })
-                        .unwrap_or_default();
-                    (
-                        status.map(|s| s.success()).unwrap_or(false),
-                        stderr_text,
-                    )
-                }
-                None => (true, String::new()),
+            let status = child_opt.as_mut().and_then(|c| c.wait().ok());
+            let stderr_text = stderr_reader
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            // Cancelled: the UI already moved on, report neither done nor error.
+            if manager.cancelled.lock().remove(&request_id) {
+                return;
+            }
+            let success = match child_opt {
+                Some(_) => status.map(|s| s.success()).unwrap_or(false),
+                None => true,
             };
             if success {
                 let _ = app.emit("ai:done", AiDoneEvent { request_id });
@@ -885,7 +1192,13 @@ fn api_request(
                 let _ = app.emit("ai:done", AiDoneEvent { request_id });
             }
             Err(msg) => {
-                let _ = app.emit("ai:error", AiErrorEvent { request_id, message: msg });
+                let _ = app.emit(
+                    "ai:error",
+                    AiErrorEvent {
+                        request_id,
+                        message: msg,
+                    },
+                );
             }
         }
     });
@@ -983,7 +1296,10 @@ fn stream_api(
                 if !delta.is_empty() {
                     let _ = app.emit(
                         "ai:chunk",
-                        AiChunkEvent { request_id, delta: delta.to_string() },
+                        AiChunkEvent {
+                            request_id,
+                            delta: delta.to_string(),
+                        },
                     );
                 }
             }
@@ -1024,7 +1340,13 @@ fn stream_stdout_json(app: AppHandle, request_id: u64, stdout: std::process::Chi
         };
         match parse_cli_event(&v) {
             Some(CliEvent::Text(t)) => {
-                let _ = app.emit("ai:chunk", AiChunkEvent { request_id, delta: t });
+                let _ = app.emit(
+                    "ai:chunk",
+                    AiChunkEvent {
+                        request_id,
+                        delta: t,
+                    },
+                );
             }
             Some(CliEvent::Usage(mut u)) => {
                 u.request_id = request_id;
@@ -1104,10 +1426,9 @@ fn stream_stdout_text(app: AppHandle, request_id: u64, mut stdout: std::process:
                         let valid_up_to = e.valid_up_to();
                         if valid_up_to > 0 {
                             // SAFETY: valid_up_to is guaranteed valid UTF-8 by from_utf8 contract.
-                            let s = unsafe {
-                                std::str::from_utf8_unchecked(&leftover[..valid_up_to])
-                            }
-                            .to_string();
+                            let s =
+                                unsafe { std::str::from_utf8_unchecked(&leftover[..valid_up_to]) }
+                                    .to_string();
                             let _ = app.emit(
                                 "ai:chunk",
                                 AiChunkEvent {
@@ -1137,8 +1458,11 @@ fn stream_stdout_text(app: AppHandle, request_id: u64, mut stdout: std::process:
 
 #[tauri::command]
 pub fn ai_cancel(state: State<'_, Arc<AiManager>>, request_id: u64) -> Result<(), String> {
-    if let Some(mut child) = state.children.lock().remove(&request_id) {
+    // Kill but keep the Child in the map: its reader thread reaps it (wait)
+    // and, seeing the cancelled mark, emits nothing.
+    if let Some(child) = state.children.lock().get_mut(&request_id) {
         let _ = child.kill();
+        state.cancelled.lock().insert(request_id);
     }
     if let Some(flag) = state.api_cancels.lock().get(&request_id) {
         flag.store(true, Ordering::Relaxed);
@@ -1149,6 +1473,25 @@ pub fn ai_cancel(state: State<'_, Arc<AiManager>>, request_id: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_for_argv_keeps_head_and_newest_tail() {
+        let msgs: Vec<ChatMessage> = (0..50)
+            .map(|i| ChatMessage {
+                role: "user".into(),
+                content: format!("msg{i} {}", "é".repeat(5000)),
+            })
+            .collect();
+        let p = build_chat_prompt(&msgs, "en");
+        assert!(p.len() > 100 * 1024);
+        let t = truncate_for_argv(&p, 100 * 1024);
+        assert!(t.len() <= 100 * 1024);
+        assert!(t.starts_with("You are an AI assistant"));
+        assert!(t.contains("earlier conversation truncated"));
+        assert!(t.contains("msg49"));
+        assert!(!t.contains("msg0 "));
+        assert_eq!(truncate_for_argv("short", 100), "short");
+    }
 
     #[test]
     fn build_prompt_includes_command_and_output() {
@@ -1361,5 +1704,129 @@ mod tests {
             build_prompt("ls", "", 0, "en")
         );
         assert!(!build_prompt("ls", "", 0, "en").contains("Environment"));
+    }
+
+    #[test]
+    fn failure_prompt_keeps_output_tail_and_asks_one_command() {
+        let out = format!("HEAD{}TAIL-ERROR", "x".repeat(MAX_OUTPUT_CHARS + 10));
+        let p = build_failure_prompt("make", &out, 2, "en", &BlockContext::default());
+        assert!(p.contains("Exit code: 2"));
+        assert!(p.contains("TAIL-ERROR"));
+        assert!(!p.contains("HEAD"));
+        assert!(p.contains("```sh"));
+        assert!(p.contains("ONE corrected command"));
+    }
+
+    fn red(s: &str) -> String {
+        redact_secrets(s).0
+    }
+
+    #[test]
+    fn redacts_private_key_blocks() {
+        let t = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\ndef\n-----END RSA PRIVATE KEY-----\nafter";
+        let (o, n) = redact_secrets(t);
+        assert_eq!(o, "before\n[REDACTED]\nafter");
+        assert_eq!(n, 1);
+        // Truncated block (no END marker).
+        let (o, n) = redact_secrets("x\n-----BEGIN PRIVATE KEY-----\nMIIE");
+        assert_eq!((o.as_str(), n), ("x\n[REDACTED]", 1));
+    }
+
+    #[test]
+    fn redacts_known_token_shapes() {
+        let cases = [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "gho_abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghu_abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghs_abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghr_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0abcdefghij_klmnopqrstuvwxyz0123456789",
+            "glpat-abcdefghij0123456789",
+            "xoxb-123456789012-abcdefghij",
+            "xoxp-123456789012-abcdefghij",
+            "sk-abcdefghijklmnopqrstuvwxyz012345",
+            "sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345",
+            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            "sk_live_abcdefghij0123456789",
+            "rk_live_abcdefghij0123456789",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N",
+        ];
+        for c in cases {
+            let (o, n) = redact_secrets(&format!("use {c} now"));
+            assert_eq!(o, "use [REDACTED] now", "case {c}");
+            assert_eq!(n, 1, "case {c}");
+        }
+    }
+
+    #[test]
+    fn redacts_authorization_headers_keeping_the_scheme() {
+        assert_eq!(
+            red("curl -H 'Authorization: Bearer abc123def456' x"),
+            "curl -H 'Authorization: Bearer [REDACTED]' x"
+        );
+        assert_eq!(
+            red("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Basic [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_only_the_password_of_url_credentials() {
+        assert_eq!(
+            red("git clone https://hugo:s3cr3tpass@github.com/x/y.git"),
+            "git clone https://hugo:[REDACTED]@github.com/x/y.git"
+        );
+        assert_eq!(red("ssh://git@host:22/repo"), "ssh://git@host:22/repo");
+    }
+
+    #[test]
+    fn redacts_keyed_assignments_keeping_the_key() {
+        assert_eq!(red("DB_PASSWORD=hunter2hunter2"), "DB_PASSWORD=[REDACTED]");
+        assert_eq!(
+            red("export API_KEY=abcdef123456"),
+            "export API_KEY=[REDACTED]"
+        );
+        assert_eq!(red("secret: topsecretvalue"), "secret: [REDACTED]");
+        assert_eq!(
+            red(r#"{"access_token": "abc-def-ghi-jkl", "id": 4}"#),
+            r#"{"access_token": "[REDACTED]", "id": 4}"#
+        );
+        // A literal "\n" (printf/echo argument) ends the value: the rest of
+        // the command stays readable and the next secret is caught on its own.
+        assert_eq!(
+            red(
+                r#"printf "DB_PASSWORD=hunter2hunter2\nAPI=ghp_abcdefghijklmnopqrstuvwxyz0123456789\nok""#
+            ),
+            r#"printf "DB_PASSWORD=[REDACTED]\nAPI=[REDACTED]\nok""#
+        );
+        assert_eq!(
+            red("MY_PRIVATE_KEY='abc def ghi'"),
+            "MY_PRIVATE_KEY='[REDACTED]'"
+        );
+        assert_eq!(red("SESSION_ID=abcdef123"), "SESSION_ID=[REDACTED]");
+        assert_eq!(red("--passwd=abcdefgh"), "--passwd=[REDACTED]");
+        assert_eq!(redact_secrets("a_credential=abcdefg b_auth=hijklmn").1, 2);
+    }
+
+    #[test]
+    fn does_not_redact_harmless_text() {
+        for t in [
+            "commit 3f2b8c1d9e0a4b5c6d7e8f9a0b1c2d3e4f5a6b7c",
+            "id 550e8400-e29b-41d4-a716-446655440000",
+            "password=$PASS",
+            "password=${PASS}",
+            "TOKEN=[REDACTED]",
+            "password=abc",
+            "author: Jean-Pierre Martin",
+            "Authentication: succeeded",
+            "ls -la /home/hugo && echo ok",
+            "task-force-with-a-very-long-name-here",
+        ] {
+            let (o, n) = redact_secrets(t);
+            assert_eq!((o.as_str(), n), (t, 0), "case {t}");
+        }
     }
 }
