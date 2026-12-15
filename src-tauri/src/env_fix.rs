@@ -23,6 +23,21 @@ use std::time::{Duration, Instant};
 /// Vars that belong solely to the AppImage's bundled Python and must be unset.
 const OWN: &[&str] = &["PYTHONHOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE"];
 
+/// Single values the AppImage runtime, its AppRun and the linuxdeploy GTK hook
+/// set for Lume's own process only (issue #50). Left in a child they make host
+/// GTK apps resolve data under the mount, force `GTK_THEME=Adwaita:*` on them,
+/// and make tools think they run inside an AppImage. The hook overwrites
+/// `GTK_THEME` without saving it, so unsetting is the closest to the host env.
+const RUNTIME: &[&str] = &[
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "GTK_DATA_PREFIX",
+    "GTK_EXE_PREFIX",
+    "GTK_THEME",
+];
+
 /// `:`-separated path lists: keep the user's entries, drop AppImage-mount ones.
 const PATH_LISTS: &[&str] = &[
     "PATH",
@@ -33,6 +48,12 @@ const PATH_LISTS: &[&str] = &[
     "GIO_EXTRA_MODULES",
     "GSETTINGS_SCHEMA_DIR",
     "GDK_PIXBUF_MODULE_FILE",
+    // Set by the GTK hook / AppRun and loaded by every GLib/Qt/GStreamer app:
+    // left in place, host apps load the bundle's (older) modules (issue #50).
+    "GIO_MODULE_DIR",
+    "GI_TYPELIB_PATH",
+    "QT_PLUGIN_PATH",
+    "GST_PLUGIN_SYSTEM_PATH",
     // Same family: left pointing at a dead /tmp/.mount_Lume.* they make GTK
     // fail to load its input-method modules ("im-cedilla.so: cannot open
     // shared object file") in every child — and in the next Lume run started
@@ -62,28 +83,47 @@ fn appimage_root() -> Option<String> {
     None
 }
 
-fn strip_appimage_path(path: &str, root: &str) -> String {
+/// Whether a path lies inside an AppImage: under our own mount, or under any
+/// AppImage mount (`/tmp/.mount_<name>XXXX`) or extract-and-run directory.
+///
+/// Matching only our own `$APPDIR` is not enough (issue #50): a Lume started
+/// from a shell of another, still running Lume (or relaunched by the updater)
+/// inherits `LD_LIBRARY_PATH` entries of that other mount. Those libraries are
+/// live and older than the host's, and break GTK apps with
+/// `undefined symbol: g_once_init_enter_pointer`.
+fn is_appimage_path(path: &str, root: Option<&str>) -> bool {
+    if root.is_some_and(|r| path.starts_with(r)) {
+        return true;
+    }
+    path.split('/')
+        .any(|c| c.starts_with(".mount_") || c.starts_with("appimage_extracted_"))
+}
+
+fn strip_appimage_path(path: &str, root: Option<&str>) -> String {
     path.split(':')
-        .filter(|p| !p.is_empty() && !p.starts_with(root))
+        .filter(|p| !p.is_empty() && !is_appimage_path(p, root))
         .collect::<Vec<_>>()
         .join(":")
 }
 
-/// `(vars_to_unset, vars_to_set)` to clean a child env. Empty when not packaged.
+/// `(vars_to_unset, vars_to_set)` to clean a child env. Path lists are always
+/// cleaned of AppImage entries, even in an unpackaged Lume started from a
+/// polluted shell; the single-value vars only when an AppImage is involved.
 fn fixups() -> (Vec<&'static str>, Vec<(&'static str, String)>) {
-    let Some(root) = appimage_root() else {
-        return (vec![], vec![]);
-    };
+    let root = appimage_root();
+    let root = root.as_deref();
     let mut unset: Vec<&'static str> = vec![];
     let mut set: Vec<(&'static str, String)> = vec![];
-    for &v in OWN {
-        if std::env::var_os(v).is_some() {
-            unset.push(v);
+    for &v in OWN.iter().chain(RUNTIME) {
+        if let Ok(val) = std::env::var(v) {
+            if root.is_some() || is_appimage_path(&val, None) {
+                unset.push(v);
+            }
         }
     }
     for &v in PATH_LISTS {
         if let Ok(val) = std::env::var(v) {
-            let kept = strip_appimage_path(&val, &root);
+            let kept = strip_appimage_path(&val, root);
             if kept.is_empty() {
                 unset.push(v);
             } else if kept != val {
@@ -276,10 +316,8 @@ pub fn user_path() -> String {
 
 fn resolve_user_path() -> String {
     let proc_path = std::env::var("PATH").unwrap_or_default();
-    let fallback = match appimage_root() {
-        Some(root) => strip_appimage_path(&proc_path, &root),
-        None => proc_path.clone(),
-    };
+    let root = appimage_root();
+    let fallback = strip_appimage_path(&proc_path, root.as_deref());
     let shell = match std::env::var("SHELL") {
         Ok(s) if !s.is_empty() => s,
         _ => return fallback,
@@ -302,10 +340,7 @@ fn resolve_user_path() -> String {
         .and_then(|(_, rest)| rest.split_once(">_END__"))
         .map(|(p, _)| p.to_string());
     match resolved {
-        Some(p) if p.split(':').any(|d| !d.is_empty()) => match appimage_root() {
-            Some(root) => strip_appimage_path(&p, &root),
-            None => p,
-        },
+        Some(p) if p.split(':').any(|d| !d.is_empty()) => strip_appimage_path(&p, root.as_deref()),
         _ => fallback,
     }
 }
@@ -381,7 +416,7 @@ mod tests {
         let root = "/tmp/.mount_Lume.AEPbMmO";
         let path = "/tmp/.mount_Lume.AEPbMmO/usr/bin:/home/u/.local/bin:/usr/bin";
         assert_eq!(
-            strip_appimage_path(path, root),
+            strip_appimage_path(path, Some(root)),
             "/home/u/.local/bin:/usr/bin"
         );
     }
@@ -390,7 +425,25 @@ mod tests {
     fn keeps_path_unchanged_without_mount() {
         let root = "/tmp/.mount_Lume.X";
         let path = "/home/u/.local/bin:/usr/bin";
-        assert_eq!(strip_appimage_path(path, root), path);
+        assert_eq!(strip_appimage_path(path, Some(root)), path);
+        assert_eq!(strip_appimage_path(path, None), path);
+    }
+
+    #[test]
+    fn strips_foreign_appimage_mounts() {
+        // Issue #50: LD_LIBRARY_PATH inherited from another live Lume mount,
+        // plus AppRun's trailing empty entry.
+        let own = "/tmp/.mount_Lume.NEW";
+        let ld = "/tmp/.mount_Lume.NEW/usr/lib/:/tmp/.mount_Lume.OLD/usr/lib/:\
+                  /tmp/appimage_extracted_abc/usr/lib:/opt/cuda/lib64:";
+        assert_eq!(strip_appimage_path(ld, Some(own)), "/opt/cuda/lib64");
+        // Unpackaged Lume started from a polluted shell: still cleaned.
+        assert_eq!(strip_appimage_path(ld, None), "/opt/cuda/lib64");
+        // A user dir merely containing "mount" is kept.
+        assert_eq!(
+            strip_appimage_path("/mnt/mount_point/lib:/home/u/.mounts", None),
+            "/mnt/mount_point/lib:/home/u/.mounts"
+        );
     }
 
     #[cfg(target_os = "linux")]
